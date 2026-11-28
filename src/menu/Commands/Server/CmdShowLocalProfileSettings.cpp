@@ -36,6 +36,8 @@ namespace astra_mail
                   << " SSL=" << (s.imapSsl ? "yes" : "no") << "\n";
         std::cout << "SMTP   : " << s.smtpHost << ":" << s.smtpPort
                   << " SSL=" << (s.smtpSsl ? "yes" : "no") << "\n";
+        std::cout << "SMTP AUTH: автовыбор LOGIN/PLAIN при подключении.\n"
+                  << "Механизм можно проверить: Система → Проверка подключения к серверам.\n";
         std::cout << "Статус : " << (ok ? "OK" : ("НЕВАЛИДНО: " + reason)) << "\n";
 
         my::pause();

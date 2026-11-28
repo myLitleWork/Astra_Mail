@@ -7,6 +7,9 @@
 #include <cstdio>
 #include <memory>
 #include <utility>
+#include <algorithm>
+#include <cctype>
+#include <sstream>
 
 namespace {
 bool sendAll(int sock, const char* data, size_t size) {
@@ -62,25 +65,93 @@ void SmtpClient::abortSession(Session& ses) {
 
 bool SmtpClient::openSession(Session& ses, std::string& error) {
     abortSession(ses);
+    ses.authMethods.clear(); ses.authMethod.clear(); ses.authAdvertised = false;
     error.clear();
+    // PLAIN uses NUL as a field separator, never as part of a credential.
+    if (user_.find('\0') != std::string::npos || pass_.find('\0') != std::string::npos) {
+        error = "SMTP AUTH: NUL in credentials"; return false;
+    }
     ses.sock = socketConnect(error);
     if (ses.sock < 0) return false;
     int code = 0;
     std::string reply;
-    auto step = [&](const char* stage, const std::string& command, int expected) {
+    astra_mail::ClearSensitiveOnExit wipeReply{reply};
+    auto failed = [&](const char* stage) {
+        error = std::string(stage) + ": " + (!astra_mail::net::lastError().empty() ? astra_mail::net::lastError() :
+            // Server replies can echo credentials, including their base64 form.
+            (reply.empty() ? "connection/protocol error" : "SMTP reply " + std::to_string(code)));
+        abortSession(ses); return false;
+    };
+    auto step = [&](const char* stage, const std::string& command, int expected,
+                    std::vector<std::string>* lines = nullptr) {
         reply.clear();
         if ((!command.empty() && !sendLine(ses.sock, command)) ||
-            !recvResponse(ses, code, reply) || code != expected) {
-            error = std::string(stage) + ": " + (!astra_mail::net::lastError().empty() ? astra_mail::net::lastError() :
-                // Server replies can echo credentials, including their base64 form.
-                (reply.empty() ? "connection/protocol error" : "SMTP reply " + std::to_string(code)));
-            abortSession(ses); return false;
-        }
+            !recvResponse(ses, code, reply, 0, lines) || code != expected)
+            return failed(stage);
         return true;
     };
-    return step("Greeting", "", 220) && step("EHLO", "EHLO astra", 250) &&
-           step("AUTH", "AUTH LOGIN", 334) && step("AUTH user", base64(user_), 334) &&
-           step("AUTH password", base64(pass_), 235);
+    std::vector<std::string> capabilities;
+    if (!step("Greeting", "", 220) || !step("EHLO", "EHLO astra", 250, &capabilities)) return false;
+    for (const auto& line : capabilities) {
+        std::istringstream tokens(line);
+        std::string keyword;
+        if (!(tokens >> keyword)) continue;
+        auto upper = [](std::string value) {
+            for (char& c : value) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+            return value;
+        };
+        keyword = upper(keyword);
+        std::string firstMethod;
+        if (keyword == "AUTH") ses.authAdvertised = true;
+        else if (keyword.compare(0, 5, "AUTH=") == 0) {
+            ses.authAdvertised = true; firstMethod = keyword.substr(5);
+        } else continue;
+        auto remember = [&](const std::string& token) {
+            const auto method = upper(token);
+            if ((method == "LOGIN" || method == "PLAIN") &&
+                std::find(ses.authMethods.begin(), ses.authMethods.end(), method) == ses.authMethods.end())
+                ses.authMethods.push_back(method);
+        };
+        remember(firstMethod);
+        std::string method;
+        while (tokens >> method) remember(method);
+    }
+    std::vector<std::string> candidates;
+    // Keep LOGIN preference for existing servers; use PLAIN when advertised.
+    for (const auto& method : {std::string("LOGIN"), std::string("PLAIN")})
+        if (!ses.authAdvertised || std::find(ses.authMethods.begin(), ses.authMethods.end(), method) != ses.authMethods.end())
+            candidates.push_back(method);
+    if (candidates.empty()) {
+        error = "SMTP AUTH: server advertised no supported mechanism (LOGIN/PLAIN)";
+        abortSession(ses); return false;
+    }
+    for (size_t i = 0; i < candidates.size(); ++i) {
+        ses.authMethod = candidates[i];
+        reply.clear();
+        // Do not include credentials in the initial AUTH command. A mechanism
+        // can then be rejected with 504 without consuming a password attempt.
+        if (!sendLine(ses.sock, "AUTH " + ses.authMethod) || !recvResponse(ses, code, reply)) return failed("AUTH");
+        if (code != 334) {
+            if (code == 504 && i + 1 < candidates.size() && !astra_mail::net::stopping()) continue;
+            return failed("AUTH");
+        }
+        // Once any credential has been sent, never try another mechanism.
+        if (ses.authMethod == "LOGIN") {
+            std::string user = base64(user_);
+            astra_mail::ClearSensitiveOnExit wipeUser{user};
+            if (!step("AUTH user", user, 334)) return false;
+            std::string password = base64(pass_);
+            astra_mail::ClearSensitiveOnExit wipePassword{password};
+            return step("AUTH password", password, 235);
+        }
+        std::string plain(1, '\0');
+        astra_mail::ClearSensitiveOnExit wipePlain{plain};
+        plain += user_; plain += '\0'; plain += pass_;
+        std::string encoded = base64(plain);
+        astra_mail::ClearSensitiveOnExit wipeEncoded{encoded};
+        return step("AUTH PLAIN response", encoded, 235);
+    }
+    return false;
 }
 
 void SmtpClient::closeSession(Session& ses) {
@@ -89,12 +160,15 @@ void SmtpClient::closeSession(Session& ses) {
 }
 
 bool SmtpClient::sendLine(int sock, const std::string& line) {
-    const std::string wire = line + "\r\n";
+    std::string wire = line + "\r\n";
+    astra_mail::ClearSensitiveOnExit wipeWire{wire};
     return sendAll(sock, wire.data(), wire.size());
 }
 
-bool SmtpClient::recvResponse(Session& ses, int& code, std::string& reply, unsigned timeoutMs) {
+bool SmtpClient::recvResponse(Session& ses, int& code, std::string& reply, unsigned timeoutMs,
+                              std::vector<std::string>* responseLines) {
     code = 0; reply.clear();
+    if (responseLines) responseLines->clear();
     astra_mail::net::beginResponse(ses.sock, timeoutMs ? timeoutMs : astra_mail::net::settingsFor(ses.sock).smtpCommandMs);
     for (size_t lines = 0; lines < 128; ++lines) {
         size_t end;
@@ -116,6 +190,7 @@ bool SmtpClient::recvResponse(Session& ses, int& code, std::string& reply, unsig
         if (line[0] < '2' || line[0] > '5' || line[1] > '5' || (code && code != current) ||
             (line.size() > 3 && line[3] != ' ' && line[3] != '-')) return false;
         code = current;
+        if (responseLines) responseLines->push_back(line.size() > 3 ? line.substr(4) : std::string{});
         if (!reply.empty()) reply += " | ";
         reply += line;
         if (line.size() == 3 || line[3] == ' ') return true;

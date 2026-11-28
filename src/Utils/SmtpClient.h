@@ -18,6 +18,10 @@ public:
     {
         astra_mail::net::Socket sock;
         std::string replyBuffer;
+        // Only supported, canonical names are exposed; never raw server text.
+        std::vector<std::string> authMethods;
+        std::string authMethod;
+        bool authAdvertised = false;
     };
 
     struct DeliveryResult
@@ -64,6 +68,7 @@ private:
     astra_mail::net::Socket socketConnect(std::string& error);
 
     static bool sendLine(int s, const std::string& text);
-    static bool recvResponse(Session& ses, int& code, std::string& reply, unsigned timeoutMs = 0);
+    static bool recvResponse(Session& ses, int& code, std::string& reply, unsigned timeoutMs = 0,
+                             std::vector<std::string>* responseLines = nullptr);
     static void abortSession(Session& ses);
 };

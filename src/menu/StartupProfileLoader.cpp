@@ -188,7 +188,20 @@ namespace astra_mail
         SmtpClient smtp(smtpConfig.host, smtpConfig.port);
         smtp.setCredentials(smtpConfig.user, password);
         SmtpClient::Session ses;
-        if (!smtp.openSession(ses, err))
+        const bool smtpOk = smtp.openSession(ses, err);
+        if (ses.authAdvertised)
+        {
+            std::cout << "[SMTP AUTH] Совместимые механизмы в ответе сервера: ";
+            if (ses.authMethods.empty()) std::cout << "нет LOGIN/PLAIN";
+            for (size_t i = 0; i < ses.authMethods.size(); ++i)
+                std::cout << (i ? ", " : "") << ses.authMethods[i];
+            std::cout << "\n";
+        }
+        else if (!ses.authMethod.empty())
+            std::cout << "[SMTP AUTH] AUTH не объявлен сервером; совместимый режим проверки.\n";
+        if (!ses.authMethod.empty())
+            std::cout << "[SMTP AUTH] Выбран механизм: " << ses.authMethod << "\n";
+        if (!smtpOk)
         {
             std::cout << "[Проверка серверов] SMTP недоступен: " << smtpConfig.host << ":" << smtpConfig.port
                       << " — " << err << "\n";
