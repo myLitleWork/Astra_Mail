@@ -122,8 +122,9 @@ namespace astra_mail
     {
 
         auto menu = menu::createThunderbirdProfilesMenu();
-        menu->run();
+        const auto result = menu->run();
         if (!std::cin.good()) return false;
+        if (result != CommandResult::ReturnToMainMenu) return false;
         std::cout << "[STARTUP] Вышли из меню выбора профилей...\n";
         auto& tb = ThunderbirdSettings::instance();
         const TbProfile& profile = tb.currentProfile();

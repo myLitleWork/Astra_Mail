@@ -10,8 +10,9 @@ astra_mail::CommandResult astra_mail::CmdOpenMenu::execute() {
     astra_mail::IdleBackground::instance().resetTimer();
 
     auto menu = factory_();   // ← КАЖДЫЙ РАЗ НОВОЕ МЕНЮ
-    menu->run();
-    return CommandResult::Continue;
+    const auto result = menu->run();
+    return result == CommandResult::ReturnToMainMenu
+        ? result : CommandResult::Continue;
 
 }
 

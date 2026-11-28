@@ -14,6 +14,22 @@ public:
         return astra_mail::CommandResult::Continue;
     }
 };
+class ReturnToMain : public astra_mail::ICommand {
+public:
+    std::string title() const override { return "Return to main"; }
+    astra_mail::CommandResult execute() override {
+        std::cout << "RETURN_TO_MAIN\n";
+        return astra_mail::CommandResult::ReturnToMainMenu;
+    }
+};
+std::unique_ptr<astra_mail::Menu> nestedReturnMenu(int depth) {
+    auto menu = std::make_unique<astra_mail::Menu>("Selection level " + std::to_string(depth));
+    if (depth == 3) menu->add(std::make_unique<ReturnToMain>());
+    else menu->add(std::make_unique<astra_mail::CmdOpenMenu>([depth] {
+        return nestedReturnMenu(depth + 1);
+    }, "Deeper selection"));
+    return menu;
+}
 }
 int main(int argc, char** argv) {
     const std::string mode = argc > 1 ? argv[1] : "menu";
@@ -22,7 +38,12 @@ int main(int argc, char** argv) {
         std::cout << "CONFIRMED=" << accepted << "\n";
     } else {
         astra_mail::Menu root("Synthetic root", true);
-        if (mode == "nested") {
+        if (mode == "return-main") {
+            root.add(std::make_unique<astra_mail::CmdOpenMenu>([] {
+                return nestedReturnMenu(1);
+            }, "Selection"));
+            root.add(std::make_unique<Action>());
+        } else if (mode == "nested") {
             root.add(std::make_unique<astra_mail::CmdOpenMenu>([] {
                 auto child = std::make_unique<astra_mail::Menu>("Synthetic child");
                 child->add(std::make_unique<Action>());

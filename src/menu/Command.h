@@ -6,7 +6,8 @@ namespace astra_mail
     enum class CommandResult
     {
         Continue,
-        ExitMenu
+        ExitMenu,
+        ReturnToMainMenu
     };
 
     struct ICommand

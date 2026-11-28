@@ -29,7 +29,7 @@ namespace astra_mail
 
     public:
         void add(std::unique_ptr<ICommand> cmd);
-        void run();
+        CommandResult run();
         void clear();
         explicit Menu(std::string title, bool isRoot = false);
 
@@ -43,7 +43,7 @@ namespace astra_mail
             return lastInput_.find_first_not_of(" \t\n\r") == std::string::npos;
         }
 
-        bool runMainMenu();
+        CommandResult runMainMenu();
         virtual void printHeader();
         virtual void printItems();
 

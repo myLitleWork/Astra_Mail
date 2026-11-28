@@ -24,10 +24,11 @@ bool runStartup()
         {
             if (!std::cin.good()) return false;
             if (!astra_mail::profileSetupMenu()) continue;
-            if (!tryLoadSavedProfile(profile)) continue;
         }
         if (!std::cin.good()) return false;
-        if (!astra_mail::pinMenu()) continue;
+        // Account selection already applied the profile and opened its PIN menu.
+        // Reloading the cache here would clear that password and ask a second time.
+        if (!ThunderbirdSettings::instance().hasMailPassword() && !astra_mail::pinMenu()) continue;
         if (!std::cin.good()) return false;
 
         if (!astra_mail::checkServersSilent())

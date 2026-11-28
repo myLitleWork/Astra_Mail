@@ -298,7 +298,7 @@ namespace astra_mail
 
         std::cout << "Аккаунт применён и профиль сохранён\n";
         pinMenu();
-        return CommandResult::ExitMenu;
+        return CommandResult::ReturnToMainMenu;
 
     }
 

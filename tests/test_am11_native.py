@@ -2,6 +2,7 @@
 """EOF/error propagation through actual startup, menus, PIN and background SMTP."""
 from __future__ import print_function
 import glob
+import json
 import os
 import select
 import subprocess
@@ -113,6 +114,153 @@ class HeldSMTP(old.SMTPServer):
         return super(HeldSMTP, self).reply(conn, text)
 
 
+def synthetic_thunderbird(home, email='first@example.invalid'):
+    profile = os.path.join(home, '.thunderbird', 'synthetic.default')
+    os.makedirs(profile, exist_ok=True)
+    with open(os.path.join(home, '.thunderbird', 'profiles.ini'), 'w') as file:
+        file.write('[Profile0]\nName=Synthetic profile\nIsRelative=1\n'
+                   'Path=synthetic.default\nDefault=1\n')
+    values = {
+        'mail.accountmanager.accounts': 'account1',
+        'mail.accountmanager.defaultaccount': 'account1',
+        'mail.account.account1.server': 'server1',
+        'mail.account.account1.identities': 'id1',
+        'mail.server.server1.type': 'imap',
+        'mail.server.server1.hostname': '127.0.0.1',
+        'mail.server.server1.userName': email,
+        'mail.server.server1.socketType': 0,
+        'mail.smtpserver.smtp1.hostname': '127.0.0.1',
+        'mail.smtpserver.smtp1.port': 25,
+        'mail.smtpserver.smtp1.username': email,
+        'mail.smtpserver.smtp1.try_ssl': 0,
+        'mail.identity.id1.useremail': email,
+        'mail.identity.id1.fullName': 'Synthetic user',
+        'mail.identity.id1.smtpServer': 'smtp1',
+    }
+    with open(os.path.join(profile, 'prefs.js'), 'w') as file:
+        for key, value in sorted(values.items()):
+            file.write('user_pref({}, {});\n'.format(json.dumps(key), json.dumps(value)))
+
+
+def create_pin(tty):
+    tty.read_until('====== Безопасность ======')
+    tty.read_until('Выбор: ')
+    tty.send('1\n')
+    for prompt, answer in [
+            ('Введите новый пароль почты: ', 'synthetic-profile-password'),
+            ('Повторите пароль: ', 'synthetic-profile-password'),
+            ('Введите новый PIN (без пробелов): ', 'synthetic-profile-pin'),
+            ('Повторите PIN: ', 'synthetic-profile-pin')]:
+        tty.read_until(prompt)
+        tty.send(answer+'\n')
+    tty.read_until('Нажмите Enter')
+    tty.send('\n')
+
+
+def offline_startup_to_main(tty):
+    # Deliberately no service on 127.0.0.1:143 in the private namespace.
+    tty.read_until('[Старт] Нет соединения с серверами.')
+    tty.read_until('Нажмите Enter')
+    tty.send('\n')
+    tty.read_until(terminal.MENU_PROMPT)
+    tty.read_until('Выбор: ')
+
+
+def profile_navigation(fixture):
+    home = fixture('profile-navigation')
+    synthetic_thunderbird(home)
+    tty = terminal.Terminal('', home, app=True)
+    try:
+        tty.read_until('====== Выбор профиля ======')
+        tty.send('1\n')
+        tty.read_until('====== Аккаунты — Synthetic profile ======')
+        tty.send('1\n')
+        create_pin(tty)
+        offline_startup_to_main(tty)
+        text = tty.data.decode('utf-8', 'replace')
+        check(text.count('====== Выбор профиля ======') == 1 and
+              text.count('====== Аккаунты — Synthetic profile ======') == 1,
+              'first account choice reaches main without reopening profile/account selectors')
+        check(text.count('====== Безопасность ======') == 1 and 'Введите PIN:' not in text,
+              'first startup creates PIN once without a second unlock prompt')
+        check('Выбранный ящик: first@example.invalid' in text and 'Аккаунт разблокирован.' in text,
+              'main menu identifies the selected mailbox and unlocked status')
+        check('synthetic-profile-password' not in text and 'synthetic-profile-pin' not in text,
+              'profile setup keeps password and PIN out of terminal output')
+        tty.send('0\n')
+        tty.finish()
+        check(tty.proc.returncode == 0 and tty.restored(), 'first setup preserves normal exit and terminal state')
+    finally:
+        tty.close()
+    with open(os.path.join(home, '.astramail/profile_cache/mail_settings.conf')) as file:
+        check('email=first@example.invalid' in file.read(), 'selected first account persists in local cache')
+
+    tty = terminal.Terminal('', home, app=True)
+    try:
+        tty.read_until('Выбор: ')
+        tty.send('1\n')
+        tty.read_until('Введите PIN: ')
+        tty.send('synthetic-wrong-pin\n')
+        tty.read_until('Неверный PIN')
+        tty.read_until('Выбор: ')
+        check(terminal.MENU_PROMPT not in tty.data.decode('utf-8', 'replace'),
+              'wrong PIN remains in security menu without entering main')
+        tty.send('1\n')
+        tty.read_until('Введите PIN: ')
+        tty.send('synthetic-profile-pin\n')
+        tty.read_until('Нажмите Enter')
+        tty.send('\n')
+        offline_startup_to_main(tty)
+        check('====== Выбор профиля ======' not in tty.data.decode('utf-8', 'replace'),
+              'restart loads the saved account without another profile selection')
+
+        # Cancel the profile selector: an ordinary Back still returns one level.
+        tty.send('2\n1\n1\n')
+        tty.read_until('====== Выбор профиля ======')
+        tty.send('2\n')
+        tty.read_until('====== Почтовый аккаунт ======')
+        tty.send('0\n0\n')
+        tty.read_until(terminal.MENU_PROMPT)
+        tty.read_until('Выбор: ')
+        check('Выбранный ящик: first@example.invalid' in
+              tty.data[tty.data.rfind(terminal.MENU_PROMPT.encode('utf-8')):].decode('utf-8', 'replace'),
+              'canceling profile choice preserves the selected mailbox and ordinary Back path')
+
+        synthetic_thunderbird(home, 'second@example.invalid')
+        start = len(tty.data)
+        tty.send('2\n1\n1\n1\n1\n')
+        create_pin(tty)
+        tty.read_until(terminal.MENU_PROMPT)
+        tty.read_until('Выбор: ')
+        text = tty.data[start:].decode('utf-8', 'replace')
+        check(text.count('====== Выбор профиля ======') == 1 and
+              text.count('====== Почтовый аккаунт ======') == 1 and
+              text.count('====== Настройки ======') == 1,
+              'account switch unwinds all selection/settings menus directly to main')
+        check('Выбранный ящик: second@example.invalid' in text and 'Аккаунт разблокирован.' in text,
+              'main immediately reflects the new mailbox and unlock status')
+        check(text.count('====== Безопасность ======') == 1,
+              'account switch opens security exactly once')
+
+        start = len(tty.data)
+        tty.send('2\n1\n1\n1\n1\n')
+        tty.read_until('====== Безопасность ======')
+        tty.read_until('Выбор: ')
+        tty.send('0\n')
+        tty.read_until(terminal.MENU_PROMPT)
+        tty.read_until('Выбор: ')
+        text = tty.data[start:].decode('utf-8', 'replace')
+        check('Выбранный ящик: second@example.invalid' in text and 'Аккаунт заблокирован.' in text,
+              'canceling PIN after account switch returns to main with an explicit locked status')
+        check('Разблокировать текущий почтовый аккаунт.' in text,
+              'locked account shows the menu path needed to unlock it')
+        tty.send('0\n')
+        tty.finish()
+        check(tty.proc.returncode == 0 and tty.restored(), 'switched/locked account can exit normally')
+    finally:
+        tty.close()
+
+
 def main():
     compile_driver()
     idle = os.path.join(BUILD, 'idle_settings.conf')
@@ -136,6 +284,14 @@ def main():
                   'complete blank/invalid choice preserves ordinary menu behavior '+repr(data))
         code, out = call([DRIVER, 'menu'], home, b'1\n0\n')
         check(code == 0 and out.count('ACTION_EXECUTED') == 1, 'complete command still executes once')
+        code, out = call([DRIVER, 'return-main'], home, b'1\n1\n1\n1\n2\n0\n')
+        check(code == 0 and out.count('ACTION_EXECUTED') == 1 and 'RETURNED EOF=0' in out,
+              'return-to-main unwinds three levels without exiting the application')
+        check(all(out.count('====== Selection level {} ======'.format(depth)) == 1 for depth in [1, 2, 3]),
+              'return-to-main does not repaint intermediate selectors')
+        code, out = call([DRIVER, 'nested'], home, b'1\n0\n0\n')
+        check(code == 0 and out.count('====== Synthetic root ======') == 2 and 'RETURNED EOF=0' in out,
+              'ordinary Back continues to close only one menu')
         for data, accepted in [(b'', False), (b'y', False), (b'yes', False), (b'\n', False),
                                (b'n\n', False), (b'y\n', True), (b' yes\n', True)]:
             code, out = call([DRIVER, 'confirm'], home, data)
@@ -229,6 +385,7 @@ def main():
         with open(idle, 'w') as file:
             file.write('idle_threshold_seconds=300\ncheck_interval_seconds=30\n')
         try:
+            profile_navigation(fixture)
             home = fixture('closed-pipe')
             seed(home, smtp, imap)
             proc = subprocess.Popen([APP], env=terminal.environment(home), stdin=subprocess.PIPE,

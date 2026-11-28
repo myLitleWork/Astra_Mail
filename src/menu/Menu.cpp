@@ -1,6 +1,7 @@
 #include "Menu.h"
 #include "Utils/ConsoleInput.h"
 #include "core/idle/IdleBackground.h"
+#include "core/thunderbird/ThunderbirdSettings.h"
 #include <thread>
 #include <chrono>
 #include <utility>
@@ -35,64 +36,68 @@ namespace astra_mail
     void Menu::printHeader()
     {
         std::cout << "====== "<< title_ << " ======\n";
+        if (isRoot_)
+        {
+            const auto& tb = ThunderbirdSettings::instance();
+            const auto identity = tb.identities().find(tb.active().identityId);
+            if (identity != tb.identities().end())
+                std::cout << "Выбранный ящик: " << identity->second.email << "\n"
+                          << (tb.hasMailPassword() ? "Аккаунт разблокирован.\n"
+                              : "Аккаунт заблокирован. Настройки → Почтовый аккаунт → Разблокировать текущий почтовый аккаунт.\n");
+        }
     }
 
 
-    void Menu::run()
+    CommandResult Menu::run()
     {
         while (std::cin.good())
         {
             clearScreen();
 
-            bool stay = runMainMenu();
-            if (!stay)
-            {
-                if (isRoot_)
-                    return;        // корневое меню → выход из приложения
-                else
-                    return;        // подменю → возврат к родителю
-            }
+            const auto result = runMainMenu();
+            // Only the root consumes a return-to-main request. Submenus pass it
+            // through CmdOpenMenu without reopening any of the parent selectors.
+            if (result == CommandResult::ReturnToMainMenu && isRoot_)
+                continue;
+            if (result != CommandResult::Continue)
+                return result;
         }
+        return CommandResult::ExitMenu;
     }
 
 
 
-    bool Menu::runMainMenu()
+    CommandResult Menu::runMainMenu()
     {
         clearScreen();
         printHeader();
         printItems();
 
         auto cOpt = readChoice();
-        if (!std::cin.good()) return false;
+        if (!std::cin.good()) return CommandResult::ExitMenu;
         if (!cOpt)
         {
             if (wasBlankInput())
-                return true;  // Enter без ввода — выход из фонового экрана, обновить меню
+                return CommandResult::Continue;  // Enter без ввода — обновить меню
             showError("Неверный выбор");
-            return true;
+            return CommandResult::Continue;
         }
 
         int c = *cOpt;
         if (c == 0)
-            return false;
+            return CommandResult::ExitMenu;
 
         if (c < 1 || c > (int)cmds_.size())
         {
             showError("Неверный выбор");
-            return true;
+            return CommandResult::Continue;
         }
 
         IdleBackground::instance().resetTimer();
 
         auto res = cmds_[c - 1]->execute();
-        if (!std::cin.good()) return false;
-
-        if (res == CommandResult::ExitMenu)
-            return false;   // выйти из текущего меню
-
-
-        return true;
+        if (!std::cin.good()) return CommandResult::ExitMenu;
+        return res;
     }
 
 
