@@ -34,6 +34,14 @@ def require(value, text):
         raise RuntimeError(text)
 
 
+def verified_native_marker(name):
+    with open(os.path.join(run, 'native-tests.log'), encoding='utf-8') as file:
+        results = re.findall(r'^' + re.escape(name) + r'=(\d+)/(\d+)$', file.read(), re.M)
+    require(len(results) == 1 and results[0][0] == results[0][1] and int(results[0][0]) > 0,
+            'missing or failed native gate: ' + name)
+    return int(results[0][0])
+
+
 request = read_json(os.path.join(run, 'build-request.json'))
 skip_tests = request.get('SkipTests', False)
 require(isinstance(skip_tests, bool), 'SkipTests must be boolean')
@@ -125,6 +133,8 @@ elif mode == 'finalize':
                 'source': {'head': request['Head'], 'dirty': request['Dirty'], 'inputSha256': inputs['InputSha256'], 'inputCount': len(inputs['Files']),
                            'versionFilePreserved': preserve_version, 'versionFileInputSha256': version['releaseInputSha256']},
                 'validation': {'nativeChecks': 0 if skip_tests else 474,
+                               'smtpAuthChecks': 0 if skip_tests else verified_native_marker('SMTP_AUTH_CHECKS'),
+                               'smtpAuthUiChecks': 0 if skip_tests else verified_native_marker('SMTP_AUTH_UI_CHECKS'),
                                'csvSampleContacts': 0 if skip_tests else 3,
                                'packagedUiCsvImport': not skip_tests,
                                'versionFlag': True, 'elf64': True, 'isolatedInstaller': not skip_tests,

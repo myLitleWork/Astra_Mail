@@ -15,12 +15,14 @@ if ($manifest.product -ne 'AstraMail' -or $manifest.version -ne $ExpectedVersion
 if ($manifest.validation.testsSkipped -eq $true) {
     if (!$AllowSkippedTests -or $manifest.validation.skipReason -ne 'explicit-user-request' -or
         $manifest.validation.nativeChecks -ne 0 -or $manifest.validation.csvSampleContacts -ne 0 -or
+        $manifest.validation.smtpAuthChecks -ne 0 -or $manifest.validation.smtpAuthUiChecks -ne 0 -or
         $manifest.validation.packagedUiCsvImport -ne $false -or
         $manifest.validation.isolatedInstaller -ne $false -or
         $manifest.validation.installedUiCsvImport -ne $false) { throw 'Skipped tests require explicit opt-in and accurate manifest evidence' }
     Write-Warning 'Package tests were skipped by explicit request; verifying integrity and provenance only.'
 } elseif ($AllowSkippedTests -or
     $manifest.validation.nativeChecks -ne 474 -or $manifest.validation.csvSampleContacts -ne 3 -or
+    $manifest.validation.smtpAuthChecks -lt 1 -or $manifest.validation.smtpAuthUiChecks -lt 1 -or
     $manifest.validation.packagedUiCsvImport -ne $true -or
     $manifest.validation.isolatedInstaller -ne $true -or
     $manifest.validation.installedUiCsvImport -ne $true) { throw 'Package provenance/validation mismatch' }
