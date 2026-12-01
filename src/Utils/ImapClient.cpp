@@ -24,6 +24,8 @@
 #include <sstream>
 #include <iostream>
 #include <fstream>
+#include <limits>
+#include <new>
 
 #if __has_include(<filesystem>)
 #include <filesystem>
@@ -323,6 +325,72 @@ bool ImapClient::fetchRawEmlByUid(const std::string& host,
 }
 
 
+namespace
+{
+    bool (*literalAllocationProbe)(std::size_t) = nullptr;
+
+    bool parseLiteralSize(const std::string& text, std::size_t& out, std::string& err)
+    {
+        if (text.empty())
+        {
+            err = "FETCH: invalid literal";
+            return false;
+        }
+        for (unsigned char c : text)
+        {
+            if (c < '0' || c > '9')
+            {
+                err = "FETCH: invalid literal";
+                return false;
+            }
+        }
+        try
+        {
+            const unsigned long value = std::stoul(text);
+            if (value > static_cast<unsigned long>(std::numeric_limits<std::size_t>::max()))
+            {
+                err = "FETCH: invalid literal";
+                return false;
+            }
+            out = static_cast<std::size_t>(value);
+            return true;
+        }
+        catch (const std::invalid_argument&)
+        {
+            err = "FETCH: invalid literal";
+            return false;
+        }
+        catch (const std::out_of_range&)
+        {
+            err = "FETCH: invalid literal";
+            return false;
+        }
+    }
+
+    bool allocateLiteral(std::string& out, std::size_t bytes, std::string& err)
+    {
+        try
+        {
+            if (literalAllocationProbe && !literalAllocationProbe(bytes))
+                throw std::bad_alloc();
+            out.resize(bytes);
+            return true;
+        }
+        catch (const std::bad_alloc&)
+        {
+            out.clear();
+            out.shrink_to_fit();
+            err = "FETCH: out of memory";
+            return false;
+        }
+    }
+}
+
+void ImapClient::setAllocationProbeForTests(bool (*probe)(std::size_t))
+{
+    literalAllocationProbe = probe;
+}
+
 bool ImapClient::fetchRawEmlByUid(ImapSession& ses,
                                   const std::string& uid,
                                   std::string& outRawEml,
@@ -339,6 +407,7 @@ bool ImapClient::fetchRawEmlByUid(ImapSession& ses,
 
     std::string line;
     size_t literalSize = 0;
+    bool sawLiteral = false;
 
     // 1️⃣ Ищем {size}
     while (recvLine(ses.sock, line))
@@ -350,19 +419,22 @@ bool ImapClient::fetchRawEmlByUid(ImapSession& ses,
         auto rb = line.find('}');
         if (lb != std::string::npos && rb != std::string::npos && rb > lb)
         {
-            literalSize = std::stoul(line.substr(lb + 1, rb - lb - 1));
+            if (!parseLiteralSize(line.substr(lb + 1, rb - lb - 1), literalSize, err))
+                return false;
+            sawLiteral = true;
             break;
         }
     }
 
-    if (literalSize == 0)
+    if (!sawLiteral || literalSize == 0)
     {
         err = "FETCH: no literal size: " + astra_mail::net::lastError();
         return false;
     }
 
     // 2️⃣ Читаем literal
-    outRawEml.resize(literalSize);
+    if (!allocateLiteral(outRawEml, literalSize, err))
+        return false;
     size_t readTotal = 0;
 
     while (readTotal < literalSize)

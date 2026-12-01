@@ -17,6 +17,7 @@
 #include "Utils/Utils.h"
 #include "Configs/Confg/ConfigPaths.h"
 #include <map>
+#include <new>
 #include <set>
 #include <string>
 #include <vector>
@@ -273,29 +274,116 @@ namespace astra_mail {
         return map;
     }
 
-    /** Читает все файлы из папки письма в inbox (subject/uid_xxx) в вектор вложений для экспорта по типам. */
-    static std::vector<ExportedAttachment> readInboxUidFolderAsAttachments(const fs::path& uidFolderPath)
+    static const char* kUnrecognizedSubjectDir = "Тема не распознана";
+
+    static void noteMail(std::ostream* log, std::vector<std::string>* outcomes, const std::string& line)
     {
-        std::vector<ExportedAttachment> out;
+        if (log) *log << line << '\n';
+        if (outcomes) outcomes->push_back(line);
+    }
+
+    struct InboxFolderRead
+    {
+        std::vector<ExportedAttachment> files;
+        std::vector<std::string> unreadable;
+        bool listed = false;
+    };
+
+    /** Читает все обычные файлы папки письма. Непрочитанный файл не выбрасывается молча. */
+    static InboxFolderRead readInboxUidFolder(const fs::path& uidFolderPath)
+    {
+        InboxFolderRead result;
         std::error_code ec;
         if (!fs::is_directory(uidFolderPath, ec))
-            return out;
-        for (const auto& entry : fs::directory_iterator(uidFolderPath, ec))
+            return result;
+        try
         {
-            if (ec)
-                continue;
-            if (!fs::is_regular_file(entry.path(), ec))
-                continue;
-            fs::path p = entry.path();
-            std::ifstream f(p, std::ios::binary);
-            if (!f)
-                continue;
-            ExportedAttachment a;
-            a.filename = p.filename().string();
-            a.data.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
-            out.push_back(std::move(a));
+            for (const auto& entry : fs::directory_iterator(uidFolderPath))
+            {
+                std::error_code fileEc;
+                if (!fs::is_regular_file(entry.path(), fileEc))
+                    continue;
+                const fs::path path = entry.path();
+                std::ifstream file(path, std::ios::binary);
+                if (!file)
+                {
+                    result.unreadable.push_back(path.filename().string());
+                    continue;
+                }
+                ExportedAttachment attachment;
+                attachment.filename = path.filename().string();
+                attachment.data.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+                if (file.bad())
+                {
+                    result.unreadable.push_back(path.filename().string());
+                    continue;
+                }
+                result.files.push_back(std::move(attachment));
+            }
+            result.listed = true;
         }
-        return out;
+        catch (...)
+        {
+            result.listed = false;
+        }
+        return result;
+    }
+
+    enum class LocalMove { Moved, Skipped, Failed };
+
+    static LocalMove transferLocalLetter(const std::string& uid,
+                                         const std::string& subject,
+                                         const fs::path& srcPath,
+                                         const fs::path& outDir,
+                                         const ExportStrategy& strategy,
+                                         AttachmentExporter& exporter,
+                                         std::ostream* log,
+                                         std::vector<std::string>* outcomes,
+                                         bool offlineTag)
+    {
+        const char* prefix = offlineTag ? "[INBOX][OFFLINE] " : "[INBOX] ";
+        if (log) *log << prefix << "uid=" << uid << " (из локального inbox)\n";
+        const InboxFolderRead read = readInboxUidFolder(srcPath);
+        if (!read.listed || !read.unreadable.empty())
+        {
+            noteMail(log, outcomes, "uid=" + uid + " Письмо не перенесено: прочитаны не все файлы. Папка во входящих сохранена.");
+            return LocalMove::Failed;
+        }
+
+        if (strategy.mode == ExportMode::BySubject)
+        {
+            const fs::path destDir = outDir / subject / srcPath.filename();
+            std::error_code ec;
+            const bool destExisted = fs::exists(destDir, ec);
+            fs::create_directories(destDir.parent_path(), ec);
+            if (ec)
+            {
+                if (log) *log << prefix << "Ошибка создания папки " << destDir.parent_path()
+                              << ": " << ec.message() << "\n";
+                return LocalMove::Failed;
+            }
+            fs::copy(srcPath, destDir, fs::copy_options::recursive, ec);
+            if (ec)
+            {
+                if (log) *log << prefix << "Ошибка копирования " << srcPath << " → " << destDir
+                              << ": " << ec.message() << "\n";
+                if (!destExisted)
+                {
+                    std::error_code ignore;
+                    fs::remove_all(destDir, ignore);
+                }
+                return LocalMove::Failed;
+            }
+            if (log) *log << prefix << "перенесено на флешку (по темам): " << uid << "\n";
+            return LocalMove::Moved;
+        }
+
+        if (read.files.empty())
+            return LocalMove::Skipped;
+        if (!exporter.exportAttachments("", uid, read.files))
+            return LocalMove::Failed;
+        if (log) *log << prefix << "перенесено на флешку (по типам вложений): " << uid << "\n";
+        return LocalMove::Moved;
     }
 
 // ----- RFC2047 (B only) -----
@@ -373,7 +461,8 @@ namespace astra_mail {
                                               const std::vector<ImapFolder>& folders,
                                               const std::string& outDir,
                                               ExportStrategy strategy,
-                                              std::ostream* log)
+                                              std::ostream* log,
+                                              std::vector<std::string>* outcomes)
     {
         MailOperationScope operation;
         if (log) *log << "[Экспорт] Запуск: " << outDir
@@ -424,45 +513,13 @@ namespace astra_mail {
             ensureDir(outDir);
             for (const auto& kv : inboxUidMap)
             {
-                const std::string& uid = kv.first;
-                const fs::path& srcPath = kv.second.second;
-                const std::string& subject = kv.second.first;
-
-                if (log) *log << "[INBOX] uid=" << uid << " (из локального inbox)\n";
-                if (strategy.mode == ExportMode::BySubject)
+                const auto moved = transferLocalLetter(kv.first, kv.second.first, kv.second.second,
+                                                       outDir, strategy, exporter, log, outcomes, false);
+                if (moved == LocalMove::Failed) { exportOk = false; continue; }
+                if (moved == LocalMove::Moved)
                 {
-                    fs::path destDir = fs::path(outDir) / subject / srcPath.filename();
-                    std::error_code ec;
-                    fs::create_directories(destDir.parent_path(), ec);
-                    if (ec)
-                    {
-                        if (log) *log << "[INBOX] Ошибка создания папки " << destDir.parent_path() << ": " << ec.message() << "\n";
-                    }
-                    else
-                    {
-                        fs::copy(srcPath, destDir, fs::copy_options::recursive, ec);
-                        if (ec)
-                        {
-                            if (log) *log << "[INBOX] Ошибка копирования " << srcPath << " → " << destDir << ": " << ec.message() << "\n";
-                        }
-                        else
-                        {
-                            if (log) *log << "[INBOX] перенесено на флешку (по темам): " << uid << "\n";
-                            ++totalExported;
-                            toDeleteFromInbox.push_back(srcPath);
-                        }
-                    }
-                }
-                else
-                {
-                    std::vector<ExportedAttachment> attachments = readInboxUidFolderAsAttachments(srcPath);
-                    if (!attachments.empty())
-                    {
-                        if (!exporter.exportAttachments("", uid, attachments)) { exportOk = false; continue; }
-                        if (log) *log << "[INBOX] перенесено на флешку (по типам вложений): " << uid << "\n";
-                        ++totalExported;
-                        toDeleteFromInbox.push_back(srcPath);
-                    }
+                    ++totalExported;
+                    toDeleteFromInbox.push_back(kv.second.second);
                 }
             }
         };
@@ -511,67 +568,53 @@ namespace astra_mail {
                     ++index;
                     if (log) *log << "[IMAP] " << index << "/" << total << " uid=" << uid << "\n";
 
+                    try
+                    {
                     auto it = inboxUidMap.find(uid);
                     if (it != inboxUidMap.end())
                     {
-                        const fs::path& srcPath = it->second.second;
-                        if (strategy.mode == ExportMode::BySubject)
+                        const auto moved = transferLocalLetter(uid, it->second.first, it->second.second,
+                                                               outDir, strategy, exporter, log, outcomes, false);
+                        if (moved == LocalMove::Failed) { exportOk = false; continue; }
+                        if (moved == LocalMove::Moved)
                         {
-                            const std::string& subject = it->second.first;
-                            fs::path destDir = fs::path(outDir) / subject / srcPath.filename();
-                            std::error_code ec;
-                            fs::create_directories(destDir.parent_path(), ec);
-                            if (ec) {
-                                if (log) *log << "[INBOX] Ошибка создания папки " << destDir.parent_path() << ": " << ec.message() << "\n";
-                            } else {
-                                fs::copy(srcPath, destDir, fs::copy_options::recursive, ec);
-                                if (ec) {
-                                    if (log) *log << "[INBOX] Ошибка копирования " << srcPath << " → " << destDir << ": " << ec.message() << "\n";
-                                } else {
-                                    if (log) *log << "[INBOX] перенесено на флешку (по темам): " << uid << "\n";
-                                    ++totalExported;
-                                    processedUids.insert(uid);
-                                    toDeleteFromInbox.push_back(srcPath);
-                                }
-                            }
-                        }
-                        else
-                        {
-                            std::vector<ExportedAttachment> attachments = readInboxUidFolderAsAttachments(srcPath);
-                            if (!attachments.empty())
-                            {
-                                if (!exporter.exportAttachments("", uid, attachments)) { exportOk = false; continue; }
-                                if (log) *log << "[INBOX] перенесено на флешку (по типам вложений): " << uid << "\n";
-                                ++totalExported;
-                                processedUids.insert(uid);
-                                toDeleteFromInbox.push_back(srcPath);
-                            }
+                            ++totalExported;
+                            processedUids.insert(uid);
+                            toDeleteFromInbox.push_back(it->second.second);
                         }
                         continue;
                     }
 
                     std::string raw;
                     if (!ImapClient::fetchRawEmlByUid(ses, uid, raw, err)) {
-                        if (log) *log << "[IMAP] FETCH uid=" << uid << " failed\n";
+                        if (err.find("out of memory") != std::string::npos)
+                        {
+                            noteMail(log, outcomes, "uid=" + uid + " Недостаточно памяти для письма. Письмо оставлено непрочитанным.");
+                            exportOk = false;
+                        }
+                        else if (err.find("invalid literal") != std::string::npos)
+                        {
+                            noteMail(log, outcomes, "uid=" + uid + " Сервер прислал некорректный размер. Письмо оставлено непрочитанным.");
+                            exportOk = false;
+                        }
+                        else if (log) *log << "[IMAP] FETCH uid=" << uid << " failed\n";
                         continue;
                     }
 
                     std::string headers;
-                    auto p = raw.find("\r\n\r\n");
-                    headers = (p != std::string::npos) ? raw.substr(0, p) : raw;
+                    if (!EmlParser::readHeaderBlock(raw, headers))
+                        headers.clear();
 
-                    std::string subject = getHeaderValue(headers, "Subject");
-                    subject = decodeRfc2047_B_words(subject);
-                    std::string from = getHeaderValue(headers, "From");
-                    from = decodeRfc2047_B_words(from);
+                    const auto subjectField = EmlParser::decodeHeaderField(headers, "Subject");
+                    const auto fromField = EmlParser::decodeHeaderField(headers, "From");
+                    std::string from = fromField.ok ? fromField.text : std::string();
                     if (from.empty())
                         from = folder.displayName;
-
-                    subject = subjResolver.resolve(subject);
 
                     std::vector<MimePart> parts;
                     if (!EmlParser::splitToPartsFromRaw(raw, parts, err)) {
                         exportOk = false;
+                        noteMail(log, outcomes, "uid=" + uid + " Письмо повреждено, оставлено непрочитанным. Файлы этой попытки не сохранены.");
                         if (log) *log << "[Экспорт] uid=" << uid << " ошибка MIME: " << err << "; письмо оставлено для повторной попытки.\n";
                         continue;
                     }
@@ -579,6 +622,8 @@ namespace astra_mail {
                     std::vector<ExportedAttachment> attachments;
                     attachments.reserve(parts.size());
                     bool decodedAll = true;
+                    bool invalidBase64 = false;
+                    bool skippedEmptyBase64 = false;
 
                     for (const auto &part: parts) {
                         ParsedPart pp = EmlParser::parsePart(part);
@@ -587,7 +632,18 @@ namespace astra_mail {
 
                         std::vector<uint8_t> data;
                         if (pp.transferEncoding == "base64") {
-                            data = decodeBase64(pp.body);
+                            const auto decoded = decodeBase64Checked(pp.body);
+                            if (!decoded.ok)
+                            {
+                                invalidBase64 = true;
+                                break;
+                            }
+                            if (decoded.data.empty())
+                            {
+                                skippedEmptyBase64 = true;
+                                continue;
+                            }
+                            data = decoded.data;
                         } else if (pp.transferEncoding == "quoted-printable") {
                             data = decodeQuotedPrintable(pp.body);
                         } else if (pp.transferEncoding.empty() ||
@@ -612,7 +668,16 @@ namespace astra_mail {
                         attachments.push_back(std::move(a));
                     }
 
-                    if (!decodedAll) { exportOk = false; continue; }
+                    if (invalidBase64 || !decodedAll) {
+                        exportOk = false;
+                        noteMail(log, outcomes, "uid=" + uid + " Письмо повреждено, оставлено непрочитанным. Файлы этой попытки не сохранены.");
+                        continue;
+                    }
+
+                    std::string resolvedSubject;
+                    bool subjectOk = subjectField.ok && subjResolver.tryResolve(subjectField.text, resolvedSubject);
+                    if (!subjectOk && strategy.mode == ExportMode::BySubject)
+                        resolvedSubject = kUnrecognizedSubjectDir;
 
                     if (log) {
                         *log << "\n==================================================\n"
@@ -621,14 +686,31 @@ namespace astra_mail {
                         *log << "==================================================\n";
                     }
 
-                    if (!exporter.exportAttachments(subject, uid, attachments)) {
+                    if (!exporter.exportAttachments(resolvedSubject, uid, attachments)) {
                         exportOk = false;
                         if (log) *log << "[Экспорт] uid=" << uid << " не сохранён полностью; письмо оставлено для повторной попытки.\n";
                         continue;
                     }
+                    if (skippedEmptyBase64) {
+                        exportOk = false;
+                        noteMail(log, outcomes, "uid=" + uid + " Пустое вложение пропущено. Письмо оставлено непрочитанным для разбора в Thunderbird.");
+                        continue;
+                    }
                     if (!ImapClient::markSeenByUid(ses, uid, err)) { exportOk = false; continue; }
+                    if (!subjectOk)
+                    {
+                        noteMail(log, outcomes, strategy.mode == ExportMode::BySubject
+                            ? "uid=" + uid + " Тема не распознана. Вложения сохранены в папке «Тема не распознана», письмо помечено прочитанным."
+                            : "uid=" + uid + " Тема не распознана. Вложения сохранены по типам, письмо помечено прочитанным.");
+                    }
                     ++totalExported;
                     processedUids.insert(uid);
+                    }
+                    catch (const std::bad_alloc&)
+                    {
+                        exportOk = false;
+                        noteMail(log, outcomes, "uid=" + uid + " Недостаточно памяти для письма. Письмо оставлено непрочитанным.");
+                    }
                 }
             }
 
@@ -642,31 +724,13 @@ namespace astra_mail {
                     const fs::path& srcPath = kv.second.second;
                     const std::string& subject = kv.second.first;
          
-                    if (log) *log << "[INBOX] uid=" << uid << " (из локального inbox)\n";
-                    if (strategy.mode == ExportMode::BySubject) {
-                        fs::path destDir = fs::path(outDir) / subject / srcPath.filename();
-                        std::error_code ec;
-                        fs::create_directories(destDir.parent_path(), ec);
-                        if (ec) {
-                            if (log) *log << "[INBOX] Ошибка создания папки " << destDir.parent_path() << ": " << ec.message() << "\n";
-                        } else {
-                            fs::copy(srcPath, destDir, fs::copy_options::recursive, ec);
-                            if (ec) {
-                                if (log) *log << "[INBOX] Ошибка копирования " << srcPath << " → " << destDir << ": " << ec.message() << "\n";
-                            } else {
-                                if (log) *log << "[INBOX] перенесено на флешку (по темам): " << uid << "\n";
-                                ++totalExported;
-                                toDeleteFromInbox.push_back(srcPath);
-                            }
-                        }
-                    } else {
-                        std::vector<ExportedAttachment> attachments = readInboxUidFolderAsAttachments(srcPath);
-                        if (!attachments.empty()) {
-                            if (!exporter.exportAttachments("", uid, attachments)) { exportOk = false; continue; }
-                            if (log) *log << "[INBOX] перенесено на флешку (по типам вложений): " << uid << "\n";
-                            ++totalExported;
-                            toDeleteFromInbox.push_back(srcPath);
-                        }
+                    const auto moved = transferLocalLetter(uid, subject, srcPath, outDir, strategy,
+                                                           exporter, log, outcomes, false);
+                    if (moved == LocalMove::Failed) { exportOk = false; continue; }
+                    if (moved == LocalMove::Moved)
+                    {
+                        ++totalExported;
+                        toDeleteFromInbox.push_back(srcPath);
                     }
                 }
             }
@@ -727,36 +791,13 @@ namespace astra_mail {
             const std::string& subject = kv.second.first;
             const fs::path& srcPath = kv.second.second;
 
-            if (strategy.mode == ExportMode::BySubject)
+            const auto moved = transferLocalLetter(uid, subject, srcPath, outDir, strategy,
+                                                   exporter, log, nullptr, true);
+            if (moved == LocalMove::Failed) { exportOk = false; continue; }
+            if (moved == LocalMove::Moved)
             {
-                fs::path destDir = fs::path(outDir) / subject / srcPath.filename();
-                std::error_code ec;
-                fs::create_directories(destDir.parent_path(), ec);
-                if (ec)
-                {
-                    if (log) *log << "[INBOX][OFFLINE] Ошибка создания папки " << destDir.parent_path()
-                                  << ": " << ec.message() << "\n";
-                    continue;
-                }
-                fs::copy(srcPath, destDir, fs::copy_options::recursive, ec);
-                if (ec)
-                {
-                    if (log) *log << "[INBOX][OFFLINE] Ошибка копирования " << srcPath << " → " << destDir
-                                  << ": " << ec.message() << "\n";
-                    continue;
-                }
                 ++totalExported;
                 toDeleteFromInbox.push_back(srcPath);
-            }
-            else
-            {
-                std::vector<ExportedAttachment> attachments = readInboxUidFolderAsAttachments(srcPath);
-                if (!attachments.empty())
-                {
-                    if (!exporter.exportAttachments("", uid, attachments)) { exportOk = false; continue; }
-                    ++totalExported;
-                    toDeleteFromInbox.push_back(srcPath);
-                }
             }
         }
 

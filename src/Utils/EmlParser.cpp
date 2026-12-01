@@ -1,4 +1,5 @@
 #include "EmlParser.h"
+#include <cstdint>
 #include <fstream>
 #include <iostream>
 #include <map>
@@ -133,6 +134,14 @@ static bool supportedNameCharset(const std::string& charset)
     return name.empty() || name == "utf-8" || name == "us-ascii" || name == "ascii";
 }
 
+static bool isAsciiName(const std::string& value)
+{
+    if (value.empty()) return false;
+    for (unsigned char c : value)
+        if (c < 32 || c > 126) return false;
+    return true;
+}
+
 static std::string extendedName(const Params& params, const std::string& name)
 {
     std::string joined;
@@ -168,8 +177,15 @@ static std::string extendedName(const Params& params, const std::string& name)
     {
         const auto first = joined.find('\'');
         const auto second = first == std::string::npos ? first : joined.find('\'', first + 1);
-        if (second == std::string::npos || !supportedNameCharset(joined.substr(0, first))) return {};
+        if (second == std::string::npos) return {};
+        const bool knownCharset = supportedNameCharset(joined.substr(0, first));
         joined.erase(0, second + 1); // charset'language'value
+        std::string decoded;
+        if (!percentDecode(joined, decoded)) return {};
+        // ASCII bytes are the same in the mail charsets this program meets.
+        // Non-ASCII bytes still require a charset the name decoder knows.
+        if (knownCharset || isAsciiName(decoded)) return decoded;
+        return {};
     }
     std::string decoded;
     return percentDecode(joined, decoded) ? decoded : std::string();
@@ -288,7 +304,12 @@ bool EmlParser::splitToPartsImpl(const std::string& raw,
     err.clear();
     if (depth > 32) { err = "MIME nesting limit exceeded"; return false; }
     MimePart part;
-    splitHeadersBody(raw, part.headers, part.body);
+    if (!splitHeadersBody(raw, part.headers, part.body))
+    {
+        err = "missing header/body separator";
+        outParts.clear();
+        return false;
+    }
     const auto type = lowerAscii(getHeaderValue(part.headers, "Content-Type"));
     if (type.compare(0, 10, "multipart/") != 0 || parsePart({part.headers, {}}).isAttachment)
     {
@@ -327,7 +348,7 @@ bool EmlParser::loadFile(const std::string& path, std::string& out, std::string&
     return true;
 }
 
-void EmlParser::splitHeadersBody(const std::string& src,
+bool EmlParser::splitHeadersBody(const std::string& src,
                                  std::string& headers,
                                  std::string& body)
 {
@@ -337,15 +358,12 @@ void EmlParser::splitHeadersBody(const std::string& src,
     const auto crlf = src.find("\r\n\r\n");
     const auto lf = src.find("\n\n");
     const auto pos = crlf != std::string::npos && (lf == std::string::npos || crlf < lf) ? crlf : lf;
-    if (pos != std::string::npos)
-    {
-        headers = src.substr(0, pos);
-        body = src.substr(pos + (pos == crlf ? 4 : 2));
-        return;
-    }
+    if (pos == std::string::npos)
+        return false;
 
-    // совсем странно — считаем всё body
-    body = src;
+    headers = src.substr(0, pos);
+    body = src.substr(pos + (pos == crlf ? 4 : 2));
+    return true;
 }
 
 std::string EmlParser::extractBoundary(const std::string& headers)
@@ -414,8 +432,19 @@ bool EmlParser::extractTopHeaders(const std::string& rawEml,
                                   std::string& headers,
                                   std::string& body)
 {
-    splitHeadersBody(rawEml, headers, body);
-    return rawEml.find("\r\n\r\n") != std::string::npos || rawEml.find("\n\n") != std::string::npos;
+    return splitHeadersBody(rawEml, headers, body);
+}
+
+bool EmlParser::readHeaderBlock(const std::string& rawEml, std::string& headers)
+{
+    headers.clear();
+    const auto crlf = rawEml.find("\r\n\r\n");
+    const auto lf = rawEml.find("\n\n");
+    const auto pos = crlf != std::string::npos && (lf == std::string::npos || crlf < lf) ? crlf : lf;
+    if (pos == std::string::npos)
+        return false;
+    headers.assign(rawEml.data(), pos);
+    return true;
 }
 
 std::string EmlParser::extractSubject(const std::string& headers)
@@ -425,6 +454,166 @@ std::string EmlParser::extractSubject(const std::string& headers)
         return "NO_SUBJECT";
 
     return v;
+}
+
+static bool validUtf8(const std::string& bytes)
+{
+    const auto* p = reinterpret_cast<const unsigned char*>(bytes.data());
+    const auto* end = p + bytes.size();
+    while (p < end)
+    {
+        if (*p < 0x80) { ++p; continue; }
+        if (*p < 0xC2) return false;
+        int need = *p >= 0xF0 ? 3 : *p >= 0xE0 ? 2 : 1;
+        if (p + need >= end) return false;
+        if (*p == 0xE0 && p[1] < 0xA0) return false;
+        if (*p == 0xED && p[1] >= 0xA0) return false;
+        if (*p == 0xF0 && p[1] < 0x90) return false;
+        if (*p == 0xF4 && p[1] >= 0x90) return false;
+        if (*p >= 0xF5) return false;
+        ++p;
+        for (int i = 0; i < need; ++i, ++p)
+            if ((*p & 0xC0) != 0x80) return false;
+    }
+    return true;
+}
+
+static void appendUtf8(std::string& out, uint32_t code)
+{
+    if (code < 0x80) out.push_back(static_cast<char>(code));
+    else if (code < 0x800)
+    {
+        out.push_back(static_cast<char>(0xC0 | (code >> 6)));
+        out.push_back(static_cast<char>(0x80 | (code & 0x3F)));
+    }
+    else
+    {
+        out.push_back(static_cast<char>(0xE0 | (code >> 12)));
+        out.push_back(static_cast<char>(0x80 | ((code >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (code & 0x3F)));
+    }
+}
+
+static bool headerCharset(const std::string& charset, std::string& kind)
+{
+    kind = lowerAscii(charset);
+    if (kind == "utf-8" || kind == "us-ascii" || kind == "ascii") return true;
+    if (kind == "windows-1251" || kind == "cp1251" || kind == "windows1251") return true;
+    return false;
+}
+
+static bool convertHeaderBytes(const std::string& kind, const std::string& bytes, std::string& out)
+{
+    out.clear();
+    if (kind == "utf-8")
+    {
+        if (!validUtf8(bytes)) return false;
+        out = bytes;
+        return true;
+    }
+    if (kind == "us-ascii" || kind == "ascii")
+    {
+        for (unsigned char c : bytes)
+            if (c > 127) return false;
+        out = bytes;
+        return true;
+    }
+    // windows-1251 / cp1251. 0x98 is undefined and fails the field.
+    static const uint16_t cp1251[128] = {
+        0x0402,0x0403,0x201A,0x0453,0x201E,0x2026,0x2020,0x2021,
+        0x20AC,0x2030,0x0409,0x2039,0x040A,0x040C,0x040B,0x040F,
+        0x0452,0x2018,0x2019,0x201C,0x201D,0x2022,0x2013,0x2014,
+        0x0000,0x2122,0x0459,0x203A,0x045A,0x045C,0x045B,0x045F,
+        0x00A0,0x040E,0x045E,0x0408,0x00A4,0x0490,0x00A6,0x00A7,
+        0x0401,0x00A9,0x0404,0x00AB,0x00AC,0x00AD,0x00AE,0x0407,
+        0x00B0,0x00B1,0x0406,0x0456,0x0491,0x00B5,0x00B6,0x00B7,
+        0x0451,0x2116,0x0454,0x00BB,0x0458,0x0405,0x0455,0x0457
+    };
+    for (unsigned char c : bytes)
+    {
+        if (c < 0x80) { out.push_back(static_cast<char>(c)); continue; }
+        uint16_t code = c < 0xC0 ? cp1251[c - 0x80] : static_cast<uint16_t>(0x0410 + (c - 0xC0));
+        if (code == 0) return false;
+        appendUtf8(out, code);
+    }
+    return true;
+}
+
+static bool decodeHeaderWord(const std::string& charset, const std::string& encoding, const std::string& payload, std::string& decoded)
+{
+    std::string kind;
+    if (!headerCharset(charset, kind)) return false;
+    std::string bytes;
+    if (encoding == "b")
+    {
+        const auto result = decodeBase64Checked(payload);
+        if (!result.ok) return false;
+        bytes.assign(result.data.begin(), result.data.end());
+    }
+    else if (encoding == "q")
+    {
+        for (size_t i = 0; i < payload.size(); ++i)
+        {
+            unsigned char c = static_cast<unsigned char>(payload[i]);
+            if (c == '_') c = ' ';
+            else if (c == '=')
+            {
+                if (i + 2 >= payload.size()) return false;
+                const int hi = hexval(static_cast<unsigned char>(payload[i + 1]));
+                const int lo = hexval(static_cast<unsigned char>(payload[i + 2]));
+                if (hi < 0 || lo < 0) return false;
+                c = static_cast<unsigned char>((hi << 4) | lo);
+                i += 2;
+            }
+            else if (c == '\r' || c == '\n')
+                return false;
+            bytes.push_back(static_cast<char>(c));
+        }
+    }
+    else return false;
+    return convertHeaderBytes(kind, bytes, decoded);
+}
+
+EmlParser::DecodedHeaderField EmlParser::decodeHeaderField(const std::string& headers, const std::string& name)
+{
+    DecodedHeaderField result;
+    const std::string input = getHeaderValue(headers, name);
+    std::string text;
+    size_t pos = 0;
+    bool previousWord = false;
+    while (pos < input.size())
+    {
+        const auto start = input.find("=?", pos);
+        if (start == std::string::npos)
+        {
+            text += input.substr(pos);
+            break;
+        }
+        const auto charsetEnd = input.find('?', start + 2);
+        const auto encodingEnd = charsetEnd == std::string::npos ? charsetEnd : input.find('?', charsetEnd + 1);
+        const auto end = encodingEnd == std::string::npos ? encodingEnd : input.find("?=", encodingEnd + 1);
+        if (charsetEnd == std::string::npos || encodingEnd == std::string::npos || end == std::string::npos)
+        {
+            text += input.substr(pos);
+            break;
+        }
+        std::string decoded;
+        const bool wordOk = decodeHeaderWord(
+                input.substr(start + 2, charsetEnd - start - 2),
+                lowerAscii(input.substr(charsetEnd + 1, encodingEnd - charsetEnd - 1)),
+                input.substr(encodingEnd + 1, end - encodingEnd - 1),
+                decoded);
+        if (!wordOk)
+            return {};
+        const auto between = input.substr(pos, start - pos);
+        if (!previousWord || !trim(between).empty()) text += between;
+        text += decoded;
+        previousWord = true;
+        pos = end + 2;
+    }
+    result.ok = true;
+    result.text = std::move(text);
+    return result;
 }
 
 bool EmlParser::splitToPartsFromRaw(const std::string& rawEml,

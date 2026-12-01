@@ -16,6 +16,9 @@ public:
 
     // определить папку по теме письма
     std::string resolve(const std::string& subject) const;
+    // false: subject is not valid UTF-8 and cannot be compared with wregex.
+    // The caller chooses the folder; this does not substitute «Прочее».
+    bool tryResolve(const std::string& subject, std::string& folder) const;
 
 private:
     enum class RuleType
@@ -38,5 +41,5 @@ private:
 
 private:
     static std::string trim(const std::string& s);
-    static std::wstring utf8ToWstring(const std::string& s);
+    static bool utf8ToWstring(const std::string& s, std::wstring& out);
 };

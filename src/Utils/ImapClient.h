@@ -67,6 +67,10 @@ void imapClose(ImapSession& ses);
                               std::string& outRawEml,
                               std::string& err);
 
+        // Test seam. A null probe allocates normally. A probe that returns
+        // false is reported as allocation failure without throwing.
+        static void setAllocationProbeForTests(bool (*probe)(std::size_t bytes));
+
         static bool markSeenByUid(ImapSession& ses,
                            const std::string& uid,
                            std::string& err);

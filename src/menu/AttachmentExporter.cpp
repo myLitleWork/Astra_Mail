@@ -1,4 +1,5 @@
 #include "AttachmentExporter.h"
+#include <algorithm>
 #include <fstream>
 #include <iostream>
 #include <iomanip>
@@ -19,8 +20,23 @@ namespace astra_mail
         return name.empty() ? "attachment.bin" : name;
     }
 
+    static int successesBeforeForcedFailure = -1;
+
+    void AttachmentExporter::setWriteFailureForTests(int successesBeforeFailure)
+    {
+        successesBeforeForcedFailure = successesBeforeFailure;
+    }
+
     static bool writeAttachment(const fs::path& path, const ExportedAttachment& attachment)
     {
+        if (successesBeforeForcedFailure == 0)
+        {
+            std::cerr << "[Экспорт] Не удалось сохранить вложение: " << path.string() << '\n';
+            return false;
+        }
+        if (successesBeforeForcedFailure > 0)
+            --successesBeforeForcedFailure;
+
         std::ofstream out(path, std::ios::binary);
         if (out) {
             out.write(reinterpret_cast<const char*>(attachment.data.data()), attachment.data.size());
@@ -122,6 +138,23 @@ namespace astra_mail
         return false;
     }
 
+    static std::string reserveLeaf(std::vector<std::string>& reserved, const std::string& filename)
+    {
+        fs::path name(filename);
+        std::string leaf = name.filename().string();
+        const auto taken = [&](const std::string& candidate)
+        {
+            return std::find(reserved.begin(), reserved.end(), candidate) != reserved.end();
+        };
+        while (taken(leaf))
+        {
+            name = fs::path(name.stem().string() + "-" + name.extension().string());
+            leaf = name.string();
+        }
+        reserved.push_back(leaf);
+        return leaf;
+    }
+
     bool AttachmentExporter::exportBySubject(
             const std::string& subjectUsed,
             const std::string& uid,
@@ -129,28 +162,48 @@ namespace astra_mail
     {
         // ВАЖНО: папки создаём только если есть реальное вложение (как ты сделал)
         const std::string subjectDir = normalizeDirUtf8(subjectUsed);
+        const fs::path mailDir = outRoot_ / subjectDir / ("uid_" + uid);
+        std::error_code ec;
+        const bool mailDirExisted = fs::exists(mailDir, ec);
 
-        fs::path baseDir = outRoot_ / subjectDir;
-        fs::path mailDir = baseDir / ("uid_" + uid);
+        fs::create_directories(mailDir, ec);
+        if (ec)
+            return false;
 
-        bool dirCreated = false;
+        std::vector<std::string> reserved;
+        std::vector<fs::path> created;
         bool ok = true;
-
         for (const auto& a : attachments)
         {
-            if (!dirCreated)
+            const auto leaf = reserveLeaf(reserved, attachmentFilename(a.filename));
+            fs::path outFile = mailDir / leaf;
+            if (fs::exists(outFile, ec))
             {
-                fs::create_directories(mailDir);
-                dirCreated = true;
+                if (fs::is_regular_file(outFile, ec))
+                {
+                    const auto oldH = fileHash(outFile);
+                    const auto newH = bytesHash(a.data);
+                    if (!oldH.empty() && oldH == newH)
+                        continue;
+                }
+                outFile = makeUnique(mailDir, fs::path(leaf));
             }
-
-            const auto filename = attachmentFilename(a.filename);
-            fs::path outFile = mailDir / filename;
-            if (filename != a.filename || fs::is_directory(outFile))
-                outFile = makeUnique(mailDir, filename);
-            if (!writeAttachment(outFile, a)) { ok = false; continue; }
+            if (!writeAttachment(outFile, a))
+            {
+                fs::remove(outFile, ec);
+                ok = false;
+                break;
+            }
+            created.push_back(outFile);
             std::cout << "[OK] " << outFile.string()
                       << " (" << a.data.size() << " bytes)\n";
+        }
+        if (!ok)
+        {
+            for (const auto& path : created)
+                fs::remove(path, ec);
+            if (!mailDirExisted)
+                fs::remove(mailDir, ec);
         }
         return ok;
     }

@@ -18,6 +18,7 @@
 #include <thread>
 #include <chrono>
 #include <iostream>
+#include <vector>
 
 namespace astra_mail
 {
@@ -169,6 +170,7 @@ namespace astra_mail
         // --- Экспорт входящих (IMAP) — пробуем, но не блокируем отправку ---
         bool imapOk = false;
         std::string imapError;
+        std::vector<std::string> exportNotes;
         {
             std::vector<std::string> rawFolders;
             std::string& err = imapError;
@@ -202,7 +204,8 @@ namespace astra_mail
                             imap.host, imap.port, imap.user, password,
                             imapFolders, inboxPath,
                             ExportStrategy{ ExportMode::BySubject, false },
-                            nullptr
+                            nullptr,
+                            &exportNotes
                     );
                 }
             }
@@ -225,6 +228,8 @@ namespace astra_mail
         if (report.unconfirmedRecipients) status += " (будет автоповтор, возможен дубль)";
         if (!report.lastError.empty()) status += "\n  Последняя ошибка: " + report.lastError;
         if (!imapOk) status += "\n  Входящие не проверены: " + imapError;
+        for (const auto& line : exportNotes)
+            status += "\n  " + line;
         status += "\n  Следующий цикл после " + std::to_string(settings.idleThresholdSeconds ? settings.idleThresholdSeconds : 300u) +
                   " с бездействия (проверка каждые " + std::to_string(settings.checkIntervalSeconds ? settings.checkIntervalSeconds : 30u) + " с).";
         showBackgroundMenu(countInboxLetters(), report.queuedMessages, status);

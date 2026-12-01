@@ -116,6 +116,9 @@ class IMAP(object):
                     if self.mode == 'fetch-no':
                         conn.sendall(tag + b' NO synthetic denied\r\n')
                         continue
+                    if self.mode == 'bad-literal':
+                        conn.sendall(b'* 1 FETCH (BODY[] {oops}\r\n' + tag + b' OK fetched\r\n')
+                        continue
                     conn.sendall(b'* 1 FETCH (BODY[] {' + str(len(self.body)).encode('ascii') + b'}\r\n')
                     for offset in range(0, len(self.body), 2000):
                         conn.sendall(self.body[offset:offset+2000])
@@ -195,6 +198,12 @@ def main():
         check('IMAP_OK=0' in out and elapsed(out) < 900, 'stalled IMAP literal has bounded idle wait')
         out = finish(launch('imap-fetch', smtp, IMAP(mode='fetch-no'), home))
         check('IMAP_OK=0' in out and elapsed(out) < 400 and 'denied' in out, 'FETCH NO exits without waiting for a nonexistent literal')
+        out = finish(launch('imap-bad-literal', smtp, IMAP(mode='bad-literal'), home))
+        check('IMAP_OK=0' in out and 'THREW=0' in out and 'invalid literal' in out,
+              'non-numeric IMAP literal is a controlled fetch error')
+        out = finish(launch('imap-oom', smtp, imap, home))
+        check('IMAP_OK=0' in out and 'THREW=0' in out and 'out of memory' in out and 'SIZE=0' in out,
+              'allocation failure is a controlled fetch error without a huge buffer')
         peer = IMAP(delay=0.7)
         out = finish(launch('imap-append', smtp, peer, home))
         check('IMAP_OK=1' in out and len(peer.appends) == 1 and elapsed(out) > 600,

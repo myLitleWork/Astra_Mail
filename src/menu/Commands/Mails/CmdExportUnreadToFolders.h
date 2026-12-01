@@ -4,6 +4,7 @@
 #include <string>
 #include <utility>
 #include <ostream>
+#include <vector>
 
 namespace astra_mail {
 
@@ -42,13 +43,15 @@ namespace astra_mail {
         std::string title() const override;
         CommandResult execute() override;
 
-        /** Ядро экспорта непрочитанных в каталог. log == nullptr — тихий режим (для фона). */
+        /** Ядро экспорта непрочитанных в каталог. log == nullptr — без подробного журнала.
+            outcomes, если передан, получает короткие строки для ручного журнала и автопроверки. */
         static bool runExport(const std::string& host, int port,
                              const std::string& user, const std::string& pass,
                              const std::vector<ImapFolder>& folders,
                              const std::string& outDir,
                              ExportStrategy strategy,
-                             std::ostream* log);
+                             std::ostream* log,
+                             std::vector<std::string>* outcomes = nullptr);
 
         /** Офлайн-режим: переносит письма из локального inbox в outDir (обычно на флешку), без IMAP. */
         static bool runExportFromLocalInbox(const std::string& outDir,

@@ -1,5 +1,7 @@
+#include "Utils/Base64.h"
 #include "Utils/EmlParser.h"
 #include "menu/AttachmentExporter.h"
+#include "Resolver/Resolvers/SubjectFolderResolver.h"
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -56,9 +58,14 @@ int main(int argc, char** argv)
         check(parse(prefix + "Content-Disposition: attachment; filename*=UTF-8''a+b%20c.ATL").filename == "a+b c.ATL", "percent decoding preserves literal plus");
         check(parse(prefix + "Content-Disposition: attachment; filename*=UTF-8''%D0%A2%D0%B5%D1%81%D1%82.ATL").filename == u8"Тест.ATL", "UTF-8 extended name keeps its original bytes");
         for (const auto& suffix : {
-            "filename*=UTF-8''bad%ZZ.ATL", "filename*=unknown''bad.ATL",
+            "filename*=UTF-8''bad%ZZ.ATL",
             "filename*0*=UTF-8''20; filename*2*=09.ATL"})
             check(parse(prefix + "Content-Disposition: attachment; filename=2009.ATL; " + suffix).filename == "2009.ATL", "invalid extended value falls back to intact plain filename");
+        check(parse(prefix + "Content-Disposition: attachment; filename*=windows-1251''2009.ATL").filename == "2009.ATL", "ASCII filename is kept when the charset label is windows-1251");
+        check(parse(prefix + "Content-Disposition: attachment; filename*=koi8-r''2009.ATL").filename == "2009.ATL", "ASCII filename is kept for any charset label");
+        check(parse(prefix + "Content-Disposition: attachment; filename*=unknown''bad.ATL").filename == "bad.ATL", "ASCII extended name is accepted instead of being discarded");
+        check(parse(prefix + "Content-Disposition: attachment; filename=2009.ATL; filename*=windows-1251''%D2%E5.ATL").filename == "2009.ATL", "non-ASCII bytes in an unsupported name charset fall back to the plain filename");
+        check(parse(prefix + "Content-Disposition: attachment; filename*=windows-1251''%D2%E5.ATL").filename.empty(), "non-ASCII unsupported name does not invent a decoded filename");
         check(parse(prefix + "Content-Disposition: attachment; filename=\"=?UTF-8?B?MjAwOS5BVEw=?=\"").filename == "2009.ATL", "base64 encoded-word filename is decoded");
         check(parse(prefix + "Content-Disposition: attachment; filename=\"=?UTF-8?Q?2009=2EATL?=\"").filename == "2009.ATL", "Q encoded-word filename is decoded");
         check(parse(prefix + "Content-Disposition: attachment; filename=\"=?UTF-8?Q?20?=\r\n =?UTF-8?Q?09.ATL?=\"").filename == "2009.ATL", "folded adjacent encoded words join without added space");
@@ -95,6 +102,35 @@ int main(int argc, char** argv)
             tooDeep = "Content-Type: multipart/mixed; boundary=" + boundary + "\r\n\r\n--" + boundary + "\r\n" + tooDeep + "\r\n--" + boundary + "--\r\n";
         }
         check(!EmlParser::splitToPartsFromRaw(tooDeep, parts, error) && parts.empty(), "excessive MIME nesting fails cleanly with no partial result");
+        check(!EmlParser::splitToPartsFromRaw("Subject: Folder Two\r\nContent-Type: text/plain\r\nNo-separator", parts, error) && parts.empty() && !error.empty(), "missing header separator is a parse error with no parts");
+        const std::string intact = "Subject: Folder Two\r\nContent-Type: text/plain\r\n\r\nhello";
+        check(EmlParser::splitToPartsFromRaw(intact, parts, error) && parts.size() == 1 && !EmlParser::parsePart(parts.front()).isAttachment, "a complete message without attachments still parses");
+        const auto damaged = decodeBase64Checked("QUJD=REVG");
+        check(!damaged.ok && damaged.data.empty(), "truncated base64 does not yield a partial file");
+        const auto blank = decodeBase64Checked("\r\n");
+        check(blank.ok && blank.data.empty(), "whitespace-only base64 is a successful empty value");
+        const auto padded = decodeBase64Checked("QUJDRA==");
+        check(padded.ok && padded.data.size() == 4 && padded.data[0] == 'A' && padded.data[3] == 'D', "well-formed padded base64 still decodes");
+        const auto foldedSubject = EmlParser::decodeHeaderField("subject: Folder\r\n Two\r\n", "Subject");
+        check(foldedSubject.ok && foldedSubject.text == "Folder Two", "folded subject header is one readable line regardless of field case");
+        const auto qSubject = EmlParser::decodeHeaderField("Subject: =?UTF-8?Q?Folder_Two?=\r\n", "Subject");
+        check(qSubject.ok && qSubject.text == "Folder Two", "Q encoded subject decodes to the readable text");
+        const auto cpSubject = EmlParser::decodeHeaderField("Subject: =?windows-1251?Q?=D2=E5=F1=F2?=\r\n", "Subject");
+        check(cpSubject.ok && cpSubject.text == u8"Тест", "Windows-1251 subject is translated to Unicode");
+        const auto unknownSubject = EmlParser::decodeHeaderField("Subject: =?koi8-r?Q?Test?=\r\n", "Subject");
+        check(!unknownSubject.ok && unknownSubject.text.empty(), "unsupported subject charset is not guessed");
+        const auto from = EmlParser::decodeHeaderField("From: =?UTF-8?Q?Folder_Two?= <a@example.invalid>\r\n", "From");
+        check(from.ok && from.text == "Folder Two <a@example.invalid>", "sender line uses the same header decoder");
+        {
+            const fs::path rules = root / "subject_rules.conf";
+            { std::ofstream out(rules); out << "EXPECTED|regex|^Folder Two$\nWIDE|wregex|.*\nПрочее|default|*\n"; }
+            SubjectFolderResolver resolver(rules);
+            std::string folder;
+            check(resolver.load(), "load synthetic subject rules");
+            check(resolver.tryResolve("Folder Two", folder) && folder == "EXPECTED", "plain subject matches its rule");
+            check(resolver.tryResolve(u8"Тест", folder) && folder == "WIDE", "Unicode subject reaches a wide rule");
+            check(!resolver.tryResolve(std::string("\xff"), folder), "invalid subject bytes do not throw");
+        }
 
         const fs::path config = root / "groups.conf";
         { std::ofstream out(config); out << "ATL : .atl\nOTHER : *\n"; }
@@ -131,6 +167,21 @@ int main(int argc, char** argv)
         broken.loadGroups();
         check(!broken.exportAttachments("", "5", {{"2009.ATL", {'X'}}}), "directory creation failure returns failure without terminating application");
         check(read(blocked) == "existing file", "failed export preserves original data");
+        {
+            AttachmentExporter bySubject(root / "by-subject", {ExportMode::BySubject, false}, config);
+            check(bySubject.loadGroups(), "load groups for subject export");
+            check(bySubject.exportAttachments("subject", "6", {{"2009.ATL", {'A'}}, {"2009.ATL", {'B'}}}), "subject export keeps both different same-named attachments");
+            const auto uid6 = root / "by-subject" / "subject" / "uid_6";
+            check(read(uid6 / "2009.ATL") == "A" && read(uid6 / "2009-.ATL") == "B", "subject-mode collision uses the existing hyphen");
+            check(bySubject.exportAttachments("subject", "7", {{"2009.ATL", {'A'}}, {"2009.ATL", {'A'}}}), "subject export keeps both identical same-named attachments");
+            const auto uid7 = root / "by-subject" / "subject" / "uid_7";
+            check(read(uid7 / "2009.ATL") == "A" && read(uid7 / "2009-.ATL") == "A", "identical bytes in one letter still receive the next hyphen");
+            check(bySubject.exportAttachments("subject", "7", {{"2009.ATL", {'A'}}, {"2009.ATL", {'A'}}}) && !fs::exists(uid7 / "2009--.ATL"), "repeating the same saved set does not add another hyphen");
+            AttachmentExporter::setWriteFailureForTests(1);
+            const bool partial = bySubject.exportAttachments("subject", "8", {{"2009.ATL", {'A'}}, {"2009.ATL", {'B'}}});
+            AttachmentExporter::setWriteFailureForTests(-1);
+            check(!partial && !fs::exists(root / "by-subject" / "subject" / "uid_8" / "2009.ATL"), "a failed later write removes files created for that attempt");
+        }
         const std::string marker = "ATTACHMENT_NAMES_CHECKS=" + std::to_string(checks) + "/" + std::to_string(checks);
         std::cout << marker << '\n';
         return 0;

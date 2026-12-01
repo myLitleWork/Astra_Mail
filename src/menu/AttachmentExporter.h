@@ -38,6 +38,10 @@ namespace astra_mail
 
         bool loadGroups(); // читает attachment_groups.conf
 
+        // Test seam: after this many successful writes, the next write fails.
+        // A negative value disables the seam.
+        static void setWriteFailureForTests(int successesBeforeFailure);
+
         // subjectUsed: уже РЕЗОЛВНУТАЯ "маска темы" (после SubjectFolderResolver)
         // false means at least one attachment could not be saved. Callers must
         // retain the source message for retry instead of marking/deleting it.

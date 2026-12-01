@@ -21,7 +21,8 @@ def main():
         command += [os.path.join(SOURCE, name) for name in [
             'tests/attachment_names_driver.cpp', 'src/Utils/EmlParser.cpp',
             'src/Utils/Base64.cpp', 'src/menu/AttachmentExporter.cpp',
-            'src/Resolver/Resolvers/AttachmentGroupsResolver.cpp']]
+            'src/Resolver/Resolvers/AttachmentGroupsResolver.cpp',
+            'src/Resolver/Resolvers/SubjectFolderResolver.cpp']]
         command += ['-static'] if os.name == 'nt' else ['-lstdc++fs']
         subprocess.check_call(command + ['-o', driver])
         subprocess.check_call([driver, os.path.join(temp, 'synthetic')])

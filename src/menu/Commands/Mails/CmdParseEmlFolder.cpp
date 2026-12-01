@@ -203,9 +203,10 @@ namespace astra_mail {
                 if (pp.transferEncoding != "base64")
                     continue;
 
-                auto data = decodeBase64(pp.body);
-                if (data.empty())
+                const auto decoded = decodeBase64Checked(pp.body);
+                if (!decoded.ok || decoded.data.empty())
                     continue;
+                const auto& data = decoded.data;
 
                 std::string outFile = mailOutDir + "/" + pp.filename;
 

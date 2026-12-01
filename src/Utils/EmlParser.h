@@ -32,6 +32,18 @@ public:
 
     static std::string extractSubject(const std::string& headers);
 
+    // Logical header text. ok == false means an encoded-word could not be
+    // translated; text is then empty. Raw text without encoded-words is ok.
+    struct DecodedHeaderField
+    {
+        std::string text;
+        bool ok = false;
+    };
+    static DecodedHeaderField decodeHeaderField(const std::string& headers,
+                                                const std::string& name);
+    // Header block only: the body is not copied.
+    static bool readHeaderBlock(const std::string& rawEml, std::string& headers);
+
     // читает .eml, возвращает parts (если не multipart — будет 1 part: headers+body)
     static bool splitToParts(const std::string& emlPath,
                              std::vector<MimePart>& outParts,
@@ -50,7 +62,7 @@ private:
                                  std::string& err,
                                  unsigned depth = 0);
 
-    static void splitHeadersBody(const std::string& src, std::string& headers, std::string& body);
+    static bool splitHeadersBody(const std::string& src, std::string& headers, std::string& body);
     static std::string extractBoundary(const std::string& headers);
     static std::vector<std::string> splitMultipart(const std::string& body, const std::string& boundary);
 };

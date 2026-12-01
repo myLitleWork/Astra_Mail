@@ -15,12 +15,19 @@ std::string SubjectFolderResolver::trim(const std::string& s)
     return s.substr(b, e - b + 1);
 }
 
-std::wstring SubjectFolderResolver::utf8ToWstring(const std::string& s)
+bool SubjectFolderResolver::utf8ToWstring(const std::string& s, std::wstring& out)
 {
-    static std::wstring_convert<
-            std::codecvt_utf8<wchar_t>
-    > conv;
-    return conv.from_bytes(s);
+    try
+    {
+        std::wstring_convert<std::codecvt_utf8<wchar_t>> conv;
+        out = conv.from_bytes(s);
+        return true;
+    }
+    catch (...)
+    {
+        out.clear();
+        return false;
+    }
 }
 
 
@@ -64,9 +71,11 @@ bool SubjectFolderResolver::load()
             }
             else if (type == "wregex")
             {
+                std::wstring pattern;
+                if (!utf8ToWstring(patt, pattern))
+                    continue;
                 r.type = RuleType::WRegex;
-                r.wre = std::wregex(utf8ToWstring(patt),
-                                    std::regex::icase);
+                r.wre = std::wregex(pattern, std::regex::icase);
             }
             else if (type == "default")
             {
@@ -89,7 +98,16 @@ bool SubjectFolderResolver::load()
 
 std::string SubjectFolderResolver::resolve(const std::string& subject) const
 {
+    std::string folder;
+    if (!tryResolve(subject, folder))
+        return {};
+    return folder;
+}
+
+bool SubjectFolderResolver::tryResolve(const std::string& subject, std::string& folder) const
+{
     std::wstring subjectW;
+    bool wideReady = false;
 
     for (const auto& r : rules_)
     {
@@ -97,20 +115,32 @@ std::string SubjectFolderResolver::resolve(const std::string& subject) const
         {
             case RuleType::Regex:
                 if (std::regex_search(subject, r.re))
-                    return r.folder;
+                {
+                    folder = r.folder;
+                    return true;
+                }
                 break;
 
             case RuleType::WRegex:
-                if (subjectW.empty())
-                    subjectW = utf8ToWstring(subject);
+                if (!wideReady)
+                {
+                    if (!utf8ToWstring(subject, subjectW))
+                        return false;
+                    wideReady = true;
+                }
                 if (std::regex_search(subjectW, r.wre))
-                    return r.folder;
+                {
+                    folder = r.folder;
+                    return true;
+                }
                 break;
 
             case RuleType::Default:
-                return r.folder;
+                folder = r.folder;
+                return true;
         }
     }
 
-    return "Прочее";
+    folder = "Прочее";
+    return true;
 }
