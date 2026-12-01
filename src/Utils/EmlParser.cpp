@@ -1,8 +1,8 @@
 #include "EmlParser.h"
 #include <fstream>
 #include <iostream>
+#include <map>
 #include "Utils/Base64.h"
-#include "UtilsFS/FsUtils.h"
 
 
 static inline int hexval(unsigned char c)
@@ -14,184 +14,241 @@ static inline int hexval(unsigned char c)
 }
 
 
-bool EmlParser::splitToPartsImpl(const std::string& raw,
-                             std::vector<MimePart>& outParts,
-                             std::string& err)
+static std::string trim(const std::string& s)
 {
-    outParts.clear();
-    err.clear();
-
-    std::string topHeaders, topBody;
-    EmlParser::splitHeadersBody(raw, topHeaders, topBody);
-
-    const std::string boundary = EmlParser::extractBoundary(topHeaders);
-
-    if (boundary.empty())
-    {
-        MimePart p;
-        p.headers = topHeaders;
-        p.body    = topBody;
-        outParts.push_back(std::move(p));
-        return true;
-    }
-
-    auto chunks = EmlParser::splitMultipart(topBody, boundary);
-    if (chunks.empty())
-    {
-        err = "multipart but no parts found";
-        return false;
-    }
-
-    for (auto& ch : chunks)
-    {
-        MimePart part;
-        EmlParser::splitHeadersBody(ch, part.headers, part.body);
-        outParts.push_back(std::move(part));
-    }
-
-    return true;
+    const auto first = s.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) return {};
+    return s.substr(first, s.find_last_not_of(" \t\r\n") - first + 1);
 }
 
-static std::string urlDecode(const std::string& s)
+static std::string lowerAscii(std::string s)
 {
-    std::string out;
-    for (size_t i = 0; i < s.size(); ++i)
-    {
-        if (s[i] == '%' && i + 2 < s.size())
-        {
-            int hi = hexval(static_cast<unsigned char>(s[i + 1]));
-            int lo = hexval(static_cast<unsigned char>(s[i + 2]));
-
-            if (hi >= 0 && lo >= 0)
-            {
-                out.push_back(static_cast<char>((hi << 4) | lo));
-                i += 2;
-                continue;
-            }
-        }
-        else if (s[i] == '+')
-        {
-            out.push_back(' ');
-        }
-        else
-        {
-            out.push_back(s[i]);
-        }
-    }
-    return out;
-}
-static std::string extractRfc2231Filename(const std::string& headers)
-{
-    // 1️⃣ RFC 5987: одиночный вариант
-    // filename*=UTF-8''%D0%A0%D0%93%5F%34%31%2E%54%56%44
-    {
-        const std::string key = "filename*=";
-        auto p = headers.find(key);
-        if (p != std::string::npos)
-        {
-            p += key.size();
-
-            auto e = headers.find_first_of(";\r\n", p);
-            if (e == std::string::npos)
-                e = headers.size();
-
-            std::string part = headers.substr(p, e - p);
-
-            // убрать charset''
-            auto q = part.find("''");
-            if (q != std::string::npos && q + 2 <= part.size())
-                part = part.substr(q + 2);
-
-            return urlDecode(part);
-        }
-    }
-
-    // 2️⃣ RFC 2231: составной вариант filename*0*= ...
-    std::string result;
-    std::string charset;
-
-    for (int i = 0; i < 10; ++i) // обычно хватает 0..2
-    {
-        std::string key = "filename*" + std::to_string(i) + "*=";
-        auto p = headers.find(key);
-        if (p == std::string::npos)
-            break;
-
-        p += key.size();
-
-        auto e = headers.find_first_of(";\r\n", p);
-        if (e == std::string::npos)
-            e = headers.size();
-
-        std::string part = headers.substr(p, e - p);
-
-        // первый кусок может содержать charset''
-        if (i == 0)
-        {
-            auto q = part.find("''");
-            if (q != std::string::npos && q + 2 <= part.size())
-            {
-                charset = part.substr(0, q); // пока не используем
-                part = part.substr(q + 2);
-            }
-        }
-
-        result += part;
-    }
-
-    if (result.empty())
-        return {};
-
-    return urlDecode(result);
+    for (char& c : s)
+        if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+    return s;
 }
 
-
-
-
+// Read one logical field, including all of its continuation lines. Never
+// search for parameters in unrelated headers or across the header/body boundary.
 static std::string getHeaderValue(const std::string& headers,
                                   const std::string& name)
 {
-    std::string key = name + ":";
-    auto p = headers.find(key);
-    if (p == std::string::npos)
-        return {};
-
-    p += key.size();
-
-    // до конца строки
-    auto e = headers.find('\n', p);
-    if (e == std::string::npos)
-        e = headers.size();
-
-    std::string val = headers.substr(p, e - p);
-
-    // trim
-    while (!val.empty() && (val.front() == ' ' || val.front() == '\t'))
-        val.erase(val.begin());
-    while (!val.empty() && (val.back() == '\r' || val.back() == '\n'))
-        val.pop_back();
-
-    return val;
+    const auto key = lowerAscii(name);
+    std::string value;
+    bool found = false;
+    size_t pos = 0;
+    while (pos < headers.size())
+    {
+        auto end = headers.find('\n', pos);
+        if (end == std::string::npos) end = headers.size();
+        std::string line = headers.substr(pos, end - pos);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty()) break;
+        if (line.front() == ' ' || line.front() == '\t')
+        {
+            if (found) value += line; // unfold CRLF, preserve the following whitespace
+        }
+        else
+        {
+            if (found) break;
+            const auto colon = line.find(':');
+            if (colon != std::string::npos && lowerAscii(line.substr(0, colon)) == key)
+            {
+                found = true;
+                value = line.substr(colon + 1);
+            }
+        }
+        pos = end == headers.size() ? end : end + 1;
+    }
+    return trim(value);
 }
 
-static std::string getParam(const std::string& s, const std::string& name)
+using Params = std::map<std::string, std::string>;
+static Params parseParams(const std::string& value)
 {
-    auto p = s.find(name + "=");
-    if (p == std::string::npos)
-        return {};
-
-    p += name.size() + 1;
-
-    if (p < s.size() && s[p] == '"')
+    Params params;
+    auto pos = value.find(';');
+    while (pos != std::string::npos && pos < value.size())
     {
-        auto e = s.find('"', p + 1);
-        if (e == std::string::npos) return {};
-        return s.substr(p + 1, e - p - 1);
+        ++pos;
+        while (pos < value.size() && (value[pos] == ' ' || value[pos] == '\t')) ++pos;
+        const auto start = pos;
+        while (pos < value.size() && value[pos] != '=' && value[pos] != ';') ++pos;
+        if (pos == value.size()) break;
+        if (value[pos] == ';') continue;
+        const auto key = lowerAscii(trim(value.substr(start, pos - start)));
+        ++pos;
+        while (pos < value.size() && (value[pos] == ' ' || value[pos] == '\t')) ++pos;
+        std::string param;
+        if (pos < value.size() && value[pos] == '"')
+        {
+            ++pos;
+            bool closed = false;
+            while (pos < value.size())
+            {
+                char c = value[pos++];
+                if (c == '"') { closed = true; break; }
+                if (c == '\\' && pos < value.size()) c = value[pos++];
+                param.push_back(c);
+            }
+            if (!closed) break;
+        }
+        else
+        {
+            const auto startValue = pos;
+            while (pos < value.size() && value[pos] != ';') ++pos;
+            param = trim(value.substr(startValue, pos - startValue));
+        }
+        if (!key.empty()) params.emplace(key, param);
+        pos = value.find(';', pos);
     }
+    return params;
+}
 
-    auto e = s.find_first_of(";\r\n", p);
-    if (e == std::string::npos) e = s.size();
-    return s.substr(p, e - p);
+static std::string getParam(const Params& params, const std::string& name)
+{
+    const auto it = params.find(name);
+    return it == params.end() ? std::string() : it->second;
+}
+
+static bool percentDecode(const std::string& s, std::string& out)
+{
+    out.clear();
+    for (size_t i = 0; i < s.size(); ++i)
+    {
+        if (s[i] != '%') { out.push_back(s[i]); continue; }
+        if (i + 2 >= s.size()) return false;
+        const int hi = hexval(static_cast<unsigned char>(s[i + 1]));
+        const int lo = hexval(static_cast<unsigned char>(s[i + 2]));
+        if (hi < 0 || lo < 0) return false;
+        out.push_back(static_cast<char>((hi << 4) | lo));
+        i += 2;
+    }
+    return true;
+}
+
+static bool supportedNameCharset(const std::string& charset)
+{
+    const auto name = lowerAscii(charset);
+    return name.empty() || name == "utf-8" || name == "us-ascii" || name == "ascii";
+}
+
+static std::string extendedName(const Params& params, const std::string& name)
+{
+    std::string joined;
+    const auto single = params.find(name + "*");
+    bool encoded = single != params.end();
+    if (encoded) joined = single->second;
+    else
+    {
+        // Bound by the number of parameters; reject gaps rather than export
+        // a truncated name/extension from an incomplete continuation sequence.
+        size_t used = 0;
+        for (size_t i = 0; i < params.size(); ++i)
+        {
+            const auto key = name + "*" + std::to_string(i);
+            auto it = params.find(key + "*");
+            const bool pieceEncoded = it != params.end();
+            if (!pieceEncoded) it = params.find(key);
+            if (it == params.end()) break;
+            ++used;
+            if (i == 0) encoded = pieceEncoded;
+            // Decode once after joining encoded pieces: a percent escape may
+            // straddle the boundary. Escape literal '%' in unencoded pieces.
+            if (pieceEncoded) joined += it->second;
+            else for (char c : it->second) joined += c == '%' ? "%25" : std::string(1, c);
+        }
+        size_t pieces = 0;
+        const auto prefix = name + "*";
+        for (const auto& item : params)
+            if (item.first.compare(0, prefix.size(), prefix) == 0) ++pieces;
+        if (used == 0 || used != pieces) return {};
+    }
+    if (encoded)
+    {
+        const auto first = joined.find('\'');
+        const auto second = first == std::string::npos ? first : joined.find('\'', first + 1);
+        if (second == std::string::npos || !supportedNameCharset(joined.substr(0, first))) return {};
+        joined.erase(0, second + 1); // charset'language'value
+    }
+    std::string decoded;
+    return percentDecode(joined, decoded) ? decoded : std::string();
+}
+
+// Some senders use encoded-words in ordinary filename/name parameters.
+// Preserve unsupported/malformed words instead of treating undecodable data
+// as an empty name or guessing a character set.
+static std::string decodeNameWords(const std::string& input)
+{
+    std::string out;
+    size_t pos = 0;
+    bool previousWord = false;
+    while (pos < input.size())
+    {
+        const auto start = input.find("=?", pos);
+        if (start == std::string::npos) { out += input.substr(pos); break; }
+        const auto charsetEnd = input.find('?', start + 2);
+        const auto encodingEnd = charsetEnd == std::string::npos ? charsetEnd : input.find('?', charsetEnd + 1);
+        const auto end = encodingEnd == std::string::npos ? encodingEnd : input.find("?=", encodingEnd + 1);
+        std::string decoded;
+        bool valid = end != std::string::npos && supportedNameCharset(input.substr(start + 2, charsetEnd - start - 2));
+        if (valid)
+        {
+            const auto encoding = lowerAscii(input.substr(charsetEnd + 1, encodingEnd - charsetEnd - 1));
+            const auto payload = input.substr(encodingEnd + 1, end - encodingEnd - 1);
+            if (encoding == "b")
+            {
+                valid = !payload.empty() && payload.size() % 4 == 0 &&
+                    payload.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=") == std::string::npos;
+                const auto padding = payload.find('=');
+                if (padding != std::string::npos)
+                    valid = valid && padding >= payload.size() - 2 && payload.find_first_not_of('=', padding) == std::string::npos;
+                if (valid)
+                {
+                    const auto bytes = decodeBase64(payload);
+                    decoded.assign(bytes.begin(), bytes.end());
+                }
+            }
+            else if (encoding == "q")
+            {
+                for (size_t i = 0; i < payload.size() && valid; ++i)
+                {
+                    char c = payload[i];
+                    if (c == '_') c = ' ';
+                    else if (c == '=')
+                    {
+                        if (i + 2 >= payload.size()) { valid = false; break; }
+                        const int hi = hexval(static_cast<unsigned char>(payload[i + 1]));
+                        const int lo = hexval(static_cast<unsigned char>(payload[i + 2]));
+                        if (hi < 0 || lo < 0) { valid = false; break; }
+                        c = static_cast<char>((hi << 4) | lo);
+                        i += 2;
+                    }
+                    decoded.push_back(c);
+                }
+            }
+            else valid = false;
+        }
+        if (!valid)
+        {
+            out += input.substr(pos, start + 2 - pos);
+            pos = start + 2;
+            previousWord = false;
+            continue;
+        }
+        const auto between = input.substr(pos, start - pos);
+        if (!previousWord || !trim(between).empty()) out += between;
+        out += decoded;
+        previousWord = true;
+        pos = end + 2;
+    }
+    return out;
+}
+
+static std::string attachmentName(const Params& params, const std::string& key)
+{
+    const auto extended = extendedName(params, key);
+    return extended.empty() ? decodeNameWords(getParam(params, key)) : extended;
 }
 
 ParsedPart EmlParser::parsePart(const MimePart& p)
@@ -203,46 +260,56 @@ ParsedPart EmlParser::parsePart(const MimePart& p)
     std::string ct = getHeaderValue(p.headers, "Content-Type");
     out.contentType = ct;
 
-    if (!ct.empty())
-    {
-        out.charset = getParam(ct, "charset");
-        if (ct.find("text/plain") != std::string::npos)
-            out.isTextPlain = true;
-    }
+    const auto typeParams = parseParams(ct);
+    out.charset = getParam(typeParams, "charset");
+    out.isTextPlain = lowerAscii(trim(ct.substr(0, ct.find(';')))) == "text/plain";
 
     // Content-Transfer-Encoding
     out.transferEncoding =
-            getHeaderValue(p.headers, "Content-Transfer-Encoding");
+            lowerAscii(getHeaderValue(p.headers, "Content-Transfer-Encoding"));
 
     // Content-Disposition
     std::string cd = getHeaderValue(p.headers, "Content-Disposition");
-    if (!cd.empty())
-    {
-        if (cd.find("attachment") != std::string::npos)
-        {
-            out.isAttachment = true;
-            out.filename = getParam(cd, "filename");
-        }
-    }
-
-    // fallback: имя файла может быть в Content-Type
-    if (out.isAttachment && out.filename.empty())
-    {
-        std::string rfc2231 = extractRfc2231Filename(p.headers);
-        if (!rfc2231.empty())
-            out.filename = rfc2231;
-    }
-
-
-
-
+    out.filename = attachmentName(parseParams(cd), "filename");
+    if (out.filename.empty()) out.filename = attachmentName(typeParams, "name");
+    if (out.filename.empty()) out.filename = attachmentName(typeParams, "filename");
+    const auto disposition = lowerAscii(trim(cd.substr(0, cd.find(';'))));
+    out.isAttachment = disposition == "attachment" || !out.filename.empty();
     return out;
 }
 
 
-static bool startsWith(const std::string& s, const std::string& p)
+bool EmlParser::splitToPartsImpl(const std::string& raw,
+                                std::vector<MimePart>& outParts,
+                                std::string& err,
+                                unsigned depth)
 {
-    return s.size() >= p.size() && s.compare(0, p.size(), p) == 0;
+    outParts.clear();
+    err.clear();
+    if (depth > 32) { err = "MIME nesting limit exceeded"; return false; }
+    MimePart part;
+    splitHeadersBody(raw, part.headers, part.body);
+    const auto type = lowerAscii(getHeaderValue(part.headers, "Content-Type"));
+    if (type.compare(0, 10, "multipart/") != 0 || parsePart({part.headers, {}}).isAttachment)
+    {
+        outParts.push_back(std::move(part));
+        return true;
+    }
+    const auto boundary = extractBoundary(part.headers);
+    if (boundary.empty()) { err = "multipart boundary missing"; return false; }
+    const auto chunks = splitMultipart(part.body, boundary);
+    if (chunks.empty()) { err = "multipart incomplete or no parts found"; return false; }
+    for (const auto& chunk : chunks)
+    {
+        std::vector<MimePart> nested;
+        if (!splitToPartsImpl(chunk, nested, err, depth + 1))
+        {
+            outParts.clear();
+            return false;
+        }
+        for (auto& leaf : nested) outParts.push_back(std::move(leaf));
+    }
+    return true;
 }
 
 bool EmlParser::loadFile(const std::string& path, std::string& out, std::string& err)
@@ -267,20 +334,13 @@ void EmlParser::splitHeadersBody(const std::string& src,
     headers.clear();
     body.clear();
 
-    auto pos = src.find("\r\n\r\n");
+    const auto crlf = src.find("\r\n\r\n");
+    const auto lf = src.find("\n\n");
+    const auto pos = crlf != std::string::npos && (lf == std::string::npos || crlf < lf) ? crlf : lf;
     if (pos != std::string::npos)
     {
         headers = src.substr(0, pos);
-        body    = src.substr(pos + 4);
-        return;
-    }
-
-    // fallback на \n\n
-    pos = src.find("\n\n");
-    if (pos != std::string::npos)
-    {
-        headers = src.substr(0, pos);
-        body    = src.substr(pos + 2);
+        body = src.substr(pos + (pos == crlf ? 4 : 2));
         return;
     }
 
@@ -288,32 +348,9 @@ void EmlParser::splitHeadersBody(const std::string& src,
     body = src;
 }
 
-void EmlParser::trimLineEnd(std::string& s)
-{
-    while (!s.empty() && (s.back() == '\r' || s.back() == '\n'))
-        s.pop_back();
-}
-
 std::string EmlParser::extractBoundary(const std::string& headers)
 {
-    // ищем boundary= в заголовках письма (не частей)
-    auto p = headers.find("boundary=");
-    if (p == std::string::npos) return {};
-
-    p += 9;
-    if (p >= headers.size()) return {};
-
-    if (headers[p] == '"')
-    {
-        auto e = headers.find('"', p + 1);
-        if (e == std::string::npos) return {};
-        return headers.substr(p + 1, e - p - 1);
-    }
-
-    // до конца строки / ; / пробела
-    auto e = headers.find_first_of(";\r\n", p);
-    if (e == std::string::npos) e = headers.size();
-    return headers.substr(p, e - p);
+    return getParam(parseParams(getHeaderValue(headers, "Content-Type")), "boundary");
 }
 
 std::vector<std::string> EmlParser::splitMultipart(const std::string& body,
@@ -321,46 +358,44 @@ std::vector<std::string> EmlParser::splitMultipart(const std::string& body,
 {
     std::vector<std::string> chunks;
 
-    const std::string sep  = "--" + boundary;
-    const std::string end  = "--" + boundary + "--";
-
+    const std::string sep = "--" + boundary;
     size_t pos = 0;
-
-    // ищем первую границу
-    size_t first = body.find(sep, pos);
-    if (first == std::string::npos)
-        return chunks;
-
-    pos = first;
-
-    while (true)
+    size_t contentStart = 0;
+    bool opened = false;
+    while (pos < body.size())
     {
-        // граница
-        size_t b = body.find(sep, pos);
-        if (b == std::string::npos) break;
-
-        // конец?
-        if (startsWith(body.substr(b, end.size()), end))
-            break;
-
-        // перейти за строку boundary
-        size_t after = body.find('\n', b);
-        if (after == std::string::npos) break;
-        after += 1;
-
-        // следующий boundary
-        size_t next = body.find(sep, after);
-        if (next == std::string::npos) break;
-
-        // вырезаем chunk между границами
-        std::string chunk = body.substr(after, next - after);
-        trimLineEnd(chunk);
-        chunks.push_back(std::move(chunk));
-
-        pos = next;
+        auto end = body.find('\n', pos);
+        if (end == std::string::npos) end = body.size();
+        auto lineEnd = end;
+        if (lineEnd > pos && body[lineEnd - 1] == '\r') --lineEnd;
+        const auto line = body.substr(pos, lineEnd - pos);
+        if (line.compare(0, sep.size(), sep) == 0)
+        {
+            auto suffix = line.substr(sep.size());
+            const bool closing = suffix.compare(0, 2, "--") == 0;
+            if (closing) suffix.erase(0, 2);
+            if (suffix.find_first_not_of(" \t") == std::string::npos)
+            {
+                if (opened)
+                {
+                    // Only the line break introducing the boundary belongs
+                    // to the delimiter. Earlier line breaks are payload bytes.
+                    auto contentEnd = pos;
+                    if (contentEnd > contentStart && body[contentEnd - 1] == '\n') {
+                        --contentEnd;
+                        if (contentEnd > contentStart && body[contentEnd - 1] == '\r') --contentEnd;
+                    }
+                    chunks.push_back(body.substr(contentStart, contentEnd - contentStart));
+                }
+                if (closing) return chunks;
+                opened = true;
+                contentStart = end < body.size() ? end + 1 : end;
+            }
+        }
+        pos = end < body.size() ? end + 1 : end;
     }
-
-    return chunks;
+    // Do not export/mark a message on the strength of a partially parsed body.
+    return {};
 }
 
 bool EmlParser::splitToParts(const std::string& emlPath,
@@ -379,27 +414,8 @@ bool EmlParser::extractTopHeaders(const std::string& rawEml,
                                   std::string& headers,
                                   std::string& body)
 {
-    headers.clear();
-    body.clear();
-
-    auto pos = rawEml.find("\r\n\r\n");
-    if (pos != std::string::npos)
-    {
-        headers = rawEml.substr(0, pos);
-        body    = rawEml.substr(pos + 4);
-        return true;
-    }
-
-    pos = rawEml.find("\n\n");
-    if (pos != std::string::npos)
-    {
-        headers = rawEml.substr(0, pos);
-        body    = rawEml.substr(pos + 2);
-        return true;
-    }
-
-    body = rawEml;
-    return false;
+    splitHeadersBody(rawEml, headers, body);
+    return rawEml.find("\r\n\r\n") != std::string::npos || rawEml.find("\n\n") != std::string::npos;
 }
 
 std::string EmlParser::extractSubject(const std::string& headers)

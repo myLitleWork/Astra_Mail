@@ -1,5 +1,6 @@
 #include "Base64.h"
 #include <cctype>
+#include <cstdint>
 
 
 
@@ -17,7 +18,7 @@ static inline int b64val(uint8_t c)
 std::vector<unsigned char> decodeBase64(const std::string& in)
 {
     std::vector<unsigned char> out;
-    int val = 0;
+    std::uint32_t val = 0;
     int valb = -8;
 
     for (uint8_t c : in)

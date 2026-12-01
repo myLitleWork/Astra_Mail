@@ -39,7 +39,9 @@ namespace astra_mail
         bool loadGroups(); // читает attachment_groups.conf
 
         // subjectUsed: уже РЕЗОЛВНУТАЯ "маска темы" (после SubjectFolderResolver)
-        void exportAttachments(
+        // false means at least one attachment could not be saved. Callers must
+        // retain the source message for retry instead of marking/deleting it.
+        bool exportAttachments(
                 const std::string& subjectUsed,
                 const std::string& uid,
                 const std::vector<ExportedAttachment>& attachments);
@@ -50,12 +52,12 @@ namespace astra_mail
         AttachmentGroupsResolver groups_;
         std::string to_;
 
-        void exportBySubject(
+        bool exportBySubject(
                 const std::string& subjectUsed,
                 const std::string& uid,
                 const std::vector<ExportedAttachment>& attachments);
 
-        void exportByExtension(
+        bool exportByExtension(
                 const std::vector<ExportedAttachment>& attachments);
 
         static fs::path makeUnique(const fs::path& dir, fs::path name);

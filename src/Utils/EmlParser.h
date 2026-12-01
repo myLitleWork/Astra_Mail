@@ -47,10 +47,10 @@ private:
 
     static bool splitToPartsImpl(const std::string& raw,
                                  std::vector<MimePart>& outParts,
-                                 std::string& err);
+                                 std::string& err,
+                                 unsigned depth = 0);
 
     static void splitHeadersBody(const std::string& src, std::string& headers, std::string& body);
     static std::string extractBoundary(const std::string& headers);
     static std::vector<std::string> splitMultipart(const std::string& body, const std::string& boundary);
-    static void trimLineEnd(std::string& s);
 };

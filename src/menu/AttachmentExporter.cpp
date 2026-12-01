@@ -6,6 +6,30 @@
 
 namespace astra_mail
 {
+    static std::string attachmentFilename(const std::string& raw)
+    {
+        // MIME supplies a filename, not a local path. Accept either sender's
+        // path separator and keep the leaf inside the selected export folder.
+        const auto slash = raw.find_last_of("/\\");
+        std::string name = slash == std::string::npos ? raw : raw.substr(slash + 1);
+        for (char& c : name)
+            if (static_cast<unsigned char>(c) < 32 || c == 127 ||
+                std::string(":*?\"<>|").find(c) != std::string::npos) c = '_';
+        while (!name.empty() && (name.back() == ' ' || name.back() == '.')) name.pop_back();
+        return name.empty() ? "attachment.bin" : name;
+    }
+
+    static bool writeAttachment(const fs::path& path, const ExportedAttachment& attachment)
+    {
+        std::ofstream out(path, std::ios::binary);
+        if (out) {
+            out.write(reinterpret_cast<const char*>(attachment.data.data()), attachment.data.size());
+            out.close();
+            if (out) return true;
+        }
+        std::cerr << "[Экспорт] Не удалось сохранить вложение: " << path.string() << '\n';
+        return false;
+    }
 
     AttachmentExporter::AttachmentExporter(
             fs::path outRoot,
@@ -73,26 +97,32 @@ namespace astra_mail
         return std::to_string(h);
     }
 
-    void AttachmentExporter::exportAttachments(
+    bool AttachmentExporter::exportAttachments(
             const std::string& subjectUsed,
             const std::string& uid,
             const std::vector<ExportedAttachment>& attachments)
     {
         if (attachments.empty())
-            return;
+            return true;
 
-        switch (strategy_.mode)
+        try
         {
-            case ExportMode::BySubject:
-                exportBySubject(subjectUsed, uid, attachments);
-                break;
-            case ExportMode::ByExtension:
-                exportByExtension(attachments);
-                break;
+            switch (strategy_.mode)
+            {
+                case ExportMode::BySubject:
+                    return exportBySubject(subjectUsed, uid, attachments);
+                case ExportMode::ByExtension:
+                    return exportByExtension(attachments);
+            }
         }
+        catch (const fs::filesystem_error& e)
+        {
+            std::cerr << "[Экспорт] Ошибка сохранения вложений: " << e.what() << '\n';
+        }
+        return false;
     }
 
-    void AttachmentExporter::exportBySubject(
+    bool AttachmentExporter::exportBySubject(
             const std::string& subjectUsed,
             const std::string& uid,
             const std::vector<ExportedAttachment>& attachments)
@@ -104,44 +134,44 @@ namespace astra_mail
         fs::path mailDir = baseDir / ("uid_" + uid);
 
         bool dirCreated = false;
+        bool ok = true;
 
         for (const auto& a : attachments)
         {
-            if (a.data.empty()) continue;
-
             if (!dirCreated)
             {
                 fs::create_directories(mailDir);
                 dirCreated = true;
             }
 
-            fs::path outFile = mailDir / a.filename;
-            std::ofstream f(outFile, std::ios::binary);
-            if (!f) continue;
-
-            f.write(reinterpret_cast<const char*>(a.data.data()), a.data.size());
+            const auto filename = attachmentFilename(a.filename);
+            fs::path outFile = mailDir / filename;
+            if (filename != a.filename || fs::is_directory(outFile))
+                outFile = makeUnique(mailDir, filename);
+            if (!writeAttachment(outFile, a)) { ok = false; continue; }
             std::cout << "[OK] " << outFile.string()
                       << " (" << a.data.size() << " bytes)\n";
         }
+        return ok;
     }
 
-    void AttachmentExporter::exportByExtension(
+    bool AttachmentExporter::exportByExtension(
             const std::vector<ExportedAttachment>& attachments)
     {
+        bool ok = true;
         for (const auto& a : attachments)
         {
-            if (a.data.empty()) continue;
-
-            const std::string folder = groups_.resolveFolderByFilename(a.filename);
+            const auto filename = attachmentFilename(a.filename);
+            const std::string folder = groups_.resolveFolderByFilename(filename);
             fs::path dir = outRoot_ / folder;
             fs::create_directories(dir);
 
-            fs::path name(a.filename);
+            fs::path name(filename);
             fs::path dst = dir / name;
 
-            if (strategy_.dedupByHash && fs::exists(dst))
+            if (fs::exists(dst) && (strategy_.dedupByHash || filename != a.filename || fs::is_directory(dst)))
             {
-                const auto oldH = fileHash(dst);
+                const auto oldH = strategy_.dedupByHash && fs::is_regular_file(dst) ? fileHash(dst) : std::string();
                 const auto newH = bytesHash(a.data);
 
                 if (!oldH.empty() && oldH == newH)
@@ -151,15 +181,13 @@ namespace astra_mail
             }
 
 
-            std::ofstream f(dst, std::ios::binary);
-            if (!f) continue;
-
-            f.write(reinterpret_cast<const char*>(a.data.data()), a.data.size());
+            if (!writeAttachment(dst, a)) { ok = false; continue; }
             std::cout << "  ✔ "
-                      << std::left << std::setw(25) << a.filename
+                      << std::left << std::setw(25) << dst.filename().string()
                       << " (" << a.data.size() << " bytes)\n";
 
         }
+        return ok;
     }
 
 }

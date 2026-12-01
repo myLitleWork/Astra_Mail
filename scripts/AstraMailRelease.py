@@ -71,6 +71,8 @@ elif mode == 'prepare':
         with open(os.path.join(run, 'native-tests.log'), encoding='utf-8') as file:
             results = re.findall(r'AM\d+_NATIVE_CHECKS=(\d+)/(\d+)', file.read())
         require(len(results) == 8 and sum(int(a) for a, b in results) == 492 and all(a == b for a, b in results), 'native regressions incomplete')
+        verified_native_marker('ATTACHMENT_NAMES_CHECKS')
+        verified_native_marker('ATTACHMENT_EXPORT_CHECKS')
     binary = os.path.join(build, 'AstraMail')
     version_home = os.path.join(run, 'version-home')
     os.mkdir(version_home)
@@ -133,6 +135,8 @@ elif mode == 'finalize':
                 'source': {'head': request['Head'], 'dirty': request['Dirty'], 'inputSha256': inputs['InputSha256'], 'inputCount': len(inputs['Files']),
                            'versionFilePreserved': preserve_version, 'versionFileInputSha256': version['releaseInputSha256']},
                 'validation': {'nativeChecks': 0 if skip_tests else 492,
+                               'attachmentNameChecks': 0 if skip_tests else verified_native_marker('ATTACHMENT_NAMES_CHECKS'),
+                               'attachmentExportChecks': 0 if skip_tests else verified_native_marker('ATTACHMENT_EXPORT_CHECKS'),
                                'smtpAuthChecks': 0 if skip_tests else verified_native_marker('SMTP_AUTH_CHECKS'),
                                'smtpAuthUiChecks': 0 if skip_tests else verified_native_marker('SMTP_AUTH_UI_CHECKS'),
                                'csvSampleContacts': 0 if skip_tests else 3,

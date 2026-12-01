@@ -1,0 +1,141 @@
+#include "Utils/EmlParser.h"
+#include "menu/AttachmentExporter.h"
+#include <fstream>
+#include <iostream>
+#include <sstream>
+#include <stdexcept>
+
+using namespace astra_mail;
+static int checks = 0;
+static void check(bool ok, const char* label)
+{
+    if (!ok) throw std::runtime_error(label);
+    ++checks;
+    std::cout << "PASS " << label << '\n';
+}
+static ParsedPart parse(const std::string& value)
+{
+    return EmlParser::parsePart({value, "synthetic bytes"});
+}
+static std::string read(const fs::path& path)
+{
+    std::ifstream in(path, std::ios::binary);
+    return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+}
+int main(int argc, char** argv)
+{
+    if (argc != 2) return 2;
+    try {
+        const fs::path root(argv[1]);
+        fs::create_directories(root);
+        const std::string prefix = "Content-Type: application/octet-stream\r\n";
+        for (const auto& disposition : {
+            "Content-Disposition: attachment; filename=\"2009.ATL\"",
+            "Content-Disposition: attachment;\r\n filename=\"2009.ATL\"",
+            "Content-Disposition: attachment;\n\tfilename=\"2009.ATL\"",
+            "content-disposition: ATTACHMENT;\r\n\tFILENAME = \"2009.ATL\"",
+            "Content-Disposition: attachment;\r\n size=1;\r\n filename=2009.ATL   "}) {
+            const auto part = parse(prefix + disposition);
+            check(part.isAttachment && part.filename == "2009.ATL", "ordinary and folded filename survives sender formatting");
+        }
+        check(parse(prefix + "X-Content-Disposition: attachment; filename=bad\r\nContent-Disposition: attachment; filename=2009.ATL").filename == "2009.ATL", "header name matches a complete field");
+        check(parse(prefix + "Content-Disposition: attachment;\r\nX-Other: filename=bad").filename.empty(), "filename is not borrowed from another header");
+        check(parse(prefix + "Content-Disposition: attachment; xfilename=bad; filename=2009.ATL").filename == "2009.ATL", "parameter name matches a complete token");
+        check(parse(prefix + "Content-Disposition: attachment; filename=\"a;b.ATL\"").filename == "a;b.ATL", "semicolon inside quoted filename is retained");
+        check(parse(prefix + "Content-Disposition: attachment; filename=\"a\\\"b.ATL\"").filename == "a\"b.ATL", "quoted pair in filename is decoded");
+        check(parse(prefix + "Content-Disposition: attachment; filename=\"broken\r\nX-Other: filename=bad").filename.empty(), "unterminated quoted name does not consume another field");
+        for (const auto& disposition : {
+            "Content-Disposition: attachment; filename*=UTF-8''2009.ATL",
+            "Content-Disposition: attachment; filename*=\"UTF-8''2009.ATL\"",
+            "Content-Disposition: attachment; filename*=UTF-8'en'2009.ATL",
+            "Content-Disposition: attachment; filename=wrong.txt; filename*=UTF-8''2009.ATL",
+            "Content-Disposition: attachment;\r\n filename*1*=09.ATL;\r\n filename*0*=UTF-8''20",
+            "Content-Disposition: attachment; filename*0=20; filename*1=09.ATL",
+            "Content-Disposition: attachment; filename*0*=UTF-8''20; filename*1=09.ATL"})
+            check(parse(prefix + disposition).filename == "2009.ATL", "extended filename, quotes and ordered continuations are decoded");
+        check(parse(prefix + "Content-Disposition: attachment; filename*=UTF-8''a+b%20c.ATL").filename == "a+b c.ATL", "percent decoding preserves literal plus");
+        check(parse(prefix + "Content-Disposition: attachment; filename*=UTF-8''%D0%A2%D0%B5%D1%81%D1%82.ATL").filename == u8"Тест.ATL", "UTF-8 extended name keeps its original bytes");
+        for (const auto& suffix : {
+            "filename*=UTF-8''bad%ZZ.ATL", "filename*=unknown''bad.ATL",
+            "filename*0*=UTF-8''20; filename*2*=09.ATL"})
+            check(parse(prefix + "Content-Disposition: attachment; filename=2009.ATL; " + suffix).filename == "2009.ATL", "invalid extended value falls back to intact plain filename");
+        check(parse(prefix + "Content-Disposition: attachment; filename=\"=?UTF-8?B?MjAwOS5BVEw=?=\"").filename == "2009.ATL", "base64 encoded-word filename is decoded");
+        check(parse(prefix + "Content-Disposition: attachment; filename=\"=?UTF-8?Q?2009=2EATL?=\"").filename == "2009.ATL", "Q encoded-word filename is decoded");
+        check(parse(prefix + "Content-Disposition: attachment; filename=\"=?UTF-8?Q?20?=\r\n =?UTF-8?Q?09.ATL?=\"").filename == "2009.ATL", "folded adjacent encoded words join without added space");
+        check(parse(prefix + "Content-Disposition: attachment; filename=\"=?unknown?Q?2009.ATL?=\"").filename == "=?unknown?Q?2009.ATL?=", "unsupported encoded-word charset is preserved without guessing");
+        check(parse(prefix + "Content-Disposition: attachment; filename=\"=?UTF-8?B?====?=\"").filename == "=?UTF-8?B?====?=", "malformed base64 name is retained instead of decoded to empty");
+        check(parse("Content-Type: application/octet-stream;\r\n NAME=\"2009.ATL\"\r\nContent-Disposition: attachment").filename == "2009.ATL", "Content-Type name supplies missing disposition filename");
+        check(parse("Content-Type: application/octet-stream; filename*=UTF-8''2009.ATL\r\nContent-Disposition: attachment").filename == "2009.ATL", "previously supported Content-Type filename fallback is retained");
+        check(parse(prefix + "Content-Disposition: inline; filename=2009.ATL").isAttachment, "named inline part remains exportable");
+        check(!parse("Content-Type: text/plain; charset=UTF-8").isAttachment, "ordinary text is not an attachment");
+        check(parse(prefix + "Content-Disposition: attachment; filename=2009.ATL\r\nContent-Transfer-Encoding: BASE64  ").transferEncoding == "base64", "transfer encoding token ignores case and surrounding whitespace");
+        std::vector<MimePart> parts;
+        std::string error;
+        const std::string eml = "Content-Type: multipart/mixed;\r\n boundary=synthetic\r\n\r\n--synthetic\r\n" + prefix +
+            "Content-Disposition: attachment;\r\n filename=\"2009.ATL\"\r\n\r\nX\r\n--synthetic--\r\n";
+        check(EmlParser::splitToPartsFromRaw(eml, parts, error) && parts.size() == 1, "raw multipart with folded boundary is split");
+        const auto folded = EmlParser::parsePart(parts.front());
+        check(folded.filename == "2009.ATL" && folded.body == "X", "raw message preserves attachment name and bytes");
+        const std::string mixedPayload = "A\r\n\r\nB\n\n";
+        const std::string mixed = "Content-Type: application/octet-stream\nContent-Disposition: attachment;\n filename=2009.ATL\n\n" + mixedPayload;
+        check(EmlParser::splitToPartsFromRaw(mixed, parts, error) && parts.size() == 1 && parts.front().body == mixedPayload, "LF headers do not consume later CRLF sequences in binary payload");
+        std::string mixedHeaders, mixedBody;
+        check(EmlParser::extractTopHeaders(mixed, mixedHeaders, mixedBody) && mixedBody == mixedPayload, "top-header extraction uses the first header/body separator");
+        const std::string nested = "Content-Type: multipart/mixed; boundary=outer\r\n\r\npreamble\r\n--outer\r\n" + eml + "\r\n--outer--\r\nepilogue";
+        check(EmlParser::splitToPartsFromRaw(nested, parts, error) && parts.size() == 1 && EmlParser::parsePart(parts.front()).filename == "2009.ATL", "nested MIME containers expose actual attachment parts");
+        const std::string payload = "X--synthetic\r\n--synthetic-suffix\r\nY\r\n\r\n";
+        const std::string exact = "Content-Type: multipart/mixed; boundary=synthetic\r\n\r\n--synthetic\r\n" + prefix +
+            "Content-Disposition: attachment; filename=2009.ATL\r\n\r\n" + payload + "\r\n--synthetic--\r\n";
+        check(EmlParser::splitToPartsFromRaw(exact, parts, error) && parts.size() == 1 && parts.front().body == payload, "boundary-like body text and trailing payload newlines are preserved byte for byte");
+        check(!EmlParser::splitToPartsFromRaw(exact.substr(0, exact.find("\r\n--synthetic--")), parts, error) && parts.empty() && !error.empty(), "truncated multipart fails without exposing partial attachments");
+        check(!EmlParser::splitToPartsFromRaw("Content-Type: multipart/mixed\r\n\r\ninvalid", parts, error), "missing multipart boundary reports a parse error");
+        std::string tooDeep = prefix + "Content-Disposition: attachment; filename=2009.ATL\r\n\r\nX";
+        for (int i = 0; i < 34; ++i) {
+            const auto boundary = "depth" + std::to_string(i);
+            tooDeep = "Content-Type: multipart/mixed; boundary=" + boundary + "\r\n\r\n--" + boundary + "\r\n" + tooDeep + "\r\n--" + boundary + "--\r\n";
+        }
+        check(!EmlParser::splitToPartsFromRaw(tooDeep, parts, error) && parts.empty(), "excessive MIME nesting fails cleanly with no partial result");
+
+        const fs::path config = root / "groups.conf";
+        { std::ofstream out(config); out << "ATL : .atl\nOTHER : *\n"; }
+        AttachmentExporter exporter(root / "extension", {ExportMode::ByExtension, true}, config);
+        check(exporter.loadGroups(), "load synthetic groups");
+        check(exporter.exportAttachments("", "1", {{folded.filename, {'X'}}}), "export folded message succeeds");
+        const auto group = root / "extension" / "ATL";
+        check(read(group / "2009.ATL") == "X", "folded name retains case, correct group and content");
+        check(exporter.exportAttachments("", "1", {{"empty.ATL", {}}}) && fs::is_regular_file(group / "empty.ATL") && fs::file_size(group / "empty.ATL") == 0, "zero-byte attachment is preserved as an empty file");
+        check(exporter.exportAttachments("", "1", {{"2009.ATL", {'X'}}}) && !fs::exists(group / "2009-.ATL"), "existing same-name same-hash deduplication is preserved");
+        std::ostringstream display;
+        auto* saved = std::cout.rdbuf(display.rdbuf());
+        const bool collisionOk = exporter.exportAttachments("", "1", {{"2009.ATL", {'Y'}}, {"2009.ATL", {'Z'}}});
+        std::cout.rdbuf(saved);
+        check(collisionOk && read(group / "2009-.ATL") == "Y" && read(group / "2009--.ATL") == "Z", "existing dash-before-extension collision mechanism is preserved");
+        check(display.str().find("2009-.ATL") != std::string::npos && display.str().find("2009--.ATL") != std::string::npos, "display shows actual collision filenames");
+        check(exporter.exportAttachments("", "2", {{"", {'A'}}, {"", {'B'}}}), "nameless attachments can be exported");
+        const auto other = root / "extension" / "OTHER";
+        check(read(other / "attachment.bin") == "A" && read(other / "attachment-.bin") == "B", "nameless attachments use existing unique-name mechanism");
+        check(!fs::exists(other / "-") && !fs::exists(other / "--"), "empty names never become dash-only files");
+        check(exporter.exportAttachments("", "3", {{"../escape.ATL", {'P'}}, {"C:\\sender\\local.ATL", {'W'}}}), "path-bearing names are converted to leaf filenames");
+        check(read(group / "escape.ATL") == "P" && read(group / "local.ATL") == "W" && !fs::exists(root / "extension" / "escape.ATL"), "attachment paths cannot escape selected group");
+        for (const auto mode : {ExportMode::ByExtension, ExportMode::BySubject}) {
+            const auto base = root / (mode == ExportMode::ByExtension ? "no-dedup" : "subject");
+            AttachmentExporter plain(base, {mode, false}, config);
+            plain.loadGroups();
+            check(plain.exportAttachments("subject", "4", {{"", {'A'}}, {"   ", {'B'}}, {"..", {'C'}}}), "invalid names are recoverable in both export modes without deduplication");
+            const auto dir = mode == ExportMode::ByExtension ? base / "OTHER" : base / "subject" / "uid_4";
+            check(read(dir / "attachment.bin") == "A" && read(dir / "attachment-.bin") == "B" && read(dir / "attachment--.bin") == "C", "fallback collisions never overwrite another unnamed attachment");
+        }
+        const auto blocked = root / "blocked";
+        { std::ofstream out(blocked); out << "existing file"; }
+        AttachmentExporter broken(blocked, {ExportMode::ByExtension, true}, config);
+        broken.loadGroups();
+        check(!broken.exportAttachments("", "5", {{"2009.ATL", {'X'}}}), "directory creation failure returns failure without terminating application");
+        check(read(blocked) == "existing file", "failed export preserves original data");
+        const std::string marker = "ATTACHMENT_NAMES_CHECKS=" + std::to_string(checks) + "/" + std::to_string(checks);
+        std::cout << marker << '\n';
+        return 0;
+    } catch (const std::exception& e) {
+        std::cerr << "FAIL " << e.what() << '\n';
+        return 1;
+    }
+}

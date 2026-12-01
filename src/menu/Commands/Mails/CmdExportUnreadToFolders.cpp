@@ -408,6 +408,7 @@ namespace astra_mail {
         std::set<std::string> processedUids;
         std::vector<fs::path> toDeleteFromInbox;
         size_t totalExported = 0;
+        bool exportOk = true;
 
         const auto exportLocalInboxOnly = [&]()
         {
@@ -457,7 +458,7 @@ namespace astra_mail {
                     std::vector<ExportedAttachment> attachments = readInboxUidFolderAsAttachments(srcPath);
                     if (!attachments.empty())
                     {
-                        exporter.exportAttachments("", uid, attachments);
+                        if (!exporter.exportAttachments("", uid, attachments)) { exportOk = false; continue; }
                         if (log) *log << "[INBOX] перенесено на флешку (по типам вложений): " << uid << "\n";
                         ++totalExported;
                         toDeleteFromInbox.push_back(srcPath);
@@ -539,7 +540,7 @@ namespace astra_mail {
                             std::vector<ExportedAttachment> attachments = readInboxUidFolderAsAttachments(srcPath);
                             if (!attachments.empty())
                             {
-                                exporter.exportAttachments("", uid, attachments);
+                                if (!exporter.exportAttachments("", uid, attachments)) { exportOk = false; continue; }
                                 if (log) *log << "[INBOX] перенесено на флешку (по типам вложений): " << uid << "\n";
                                 ++totalExported;
                                 processedUids.insert(uid);
@@ -569,11 +570,15 @@ namespace astra_mail {
                     subject = subjResolver.resolve(subject);
 
                     std::vector<MimePart> parts;
-                    if (!EmlParser::splitToPartsFromRaw(raw, parts, err))
+                    if (!EmlParser::splitToPartsFromRaw(raw, parts, err)) {
+                        exportOk = false;
+                        if (log) *log << "[Экспорт] uid=" << uid << " ошибка MIME: " << err << "; письмо оставлено для повторной попытки.\n";
                         continue;
+                    }
 
                     std::vector<ExportedAttachment> attachments;
                     attachments.reserve(parts.size());
+                    bool decodedAll = true;
 
                     for (const auto &part: parts) {
                         ParsedPart pp = EmlParser::parsePart(part);
@@ -592,10 +597,12 @@ namespace astra_mail {
                             data.assign(pp.body.begin(), pp.body.end());
                         } else {
                             if (log) *log << "[SKIP] " << pp.filename << " unsupported encoding=" << pp.transferEncoding << "\n";
+                            decodedAll = false;
                             continue;
                         }
-                        if (data.empty()) {
+                        if (data.empty() && !pp.body.empty()) {
                             if (log) *log << "[SKIP] " << pp.filename << " decoded empty\n";
+                            decodedAll = false;
                             continue;
                         }
 
@@ -605,6 +612,8 @@ namespace astra_mail {
                         attachments.push_back(std::move(a));
                     }
 
+                    if (!decodedAll) { exportOk = false; continue; }
+
                     if (log) {
                         *log << "\n==================================================\n"
                              << "📨 От: " << from << "\n--------------------------------------------------\n";
@@ -612,8 +621,12 @@ namespace astra_mail {
                         *log << "==================================================\n";
                     }
 
-                    exporter.exportAttachments(subject, uid, attachments);
-                    ImapClient::markSeenByUid(ses, uid, err);
+                    if (!exporter.exportAttachments(subject, uid, attachments)) {
+                        exportOk = false;
+                        if (log) *log << "[Экспорт] uid=" << uid << " не сохранён полностью; письмо оставлено для повторной попытки.\n";
+                        continue;
+                    }
+                    if (!ImapClient::markSeenByUid(ses, uid, err)) { exportOk = false; continue; }
                     ++totalExported;
                     processedUids.insert(uid);
                 }
@@ -649,7 +662,7 @@ namespace astra_mail {
                     } else {
                         std::vector<ExportedAttachment> attachments = readInboxUidFolderAsAttachments(srcPath);
                         if (!attachments.empty()) {
-                            exporter.exportAttachments("", uid, attachments);
+                            if (!exporter.exportAttachments("", uid, attachments)) { exportOk = false; continue; }
                             if (log) *log << "[INBOX] перенесено на флешку (по типам вложений): " << uid << "\n";
                             ++totalExported;
                             toDeleteFromInbox.push_back(srcPath);
@@ -668,10 +681,10 @@ namespace astra_mail {
                 *log << "[INBOX] Не удалось удалить " << p << ": " << ec.message() << "\n";
         }
 
-        if (log && totalExported == 0)
+        if (log && totalExported == 0 && exportOk)
             *log << "[Экспорт] Нет непрочитанных писем с вложениями для экспорта.\n";
 
-        return true;
+        return exportOk;
     }
 
     bool CmdExportUnreadToFolders::runExportFromLocalInbox(const std::string& outDir,
@@ -706,6 +719,7 @@ namespace astra_mail {
 
         std::vector<fs::path> toDeleteFromInbox;
         size_t totalExported = 0;
+        bool exportOk = true;
 
         for (const auto& kv : inboxUidMap)
         {
@@ -739,7 +753,7 @@ namespace astra_mail {
                 std::vector<ExportedAttachment> attachments = readInboxUidFolderAsAttachments(srcPath);
                 if (!attachments.empty())
                 {
-                    exporter.exportAttachments("", uid, attachments);
+                    if (!exporter.exportAttachments("", uid, attachments)) { exportOk = false; continue; }
                     ++totalExported;
                     toDeleteFromInbox.push_back(srcPath);
                 }
@@ -754,10 +768,10 @@ namespace astra_mail {
                 *log << "[INBOX][OFFLINE] Не удалось удалить " << p << ": " << ec.message() << "\n";
         }
 
-        if (log && totalExported == 0)
+        if (log && totalExported == 0 && exportOk)
             *log << "[Экспорт][OFFLINE] Нет писем для переноса.\n";
 
-        return true;
+        return exportOk;
     }
 
     CommandResult CmdExportUnreadToFolders::execute()
