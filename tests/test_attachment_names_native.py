@@ -13,6 +13,12 @@ import tempfile
 SOURCE = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 
 
+def limit_base64_memory():
+    import resource
+    limit = 200 * 1024 * 1024
+    resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+
+
 def main():
     build = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else None
     with tempfile.TemporaryDirectory(prefix='attachment-names-', dir=build) as temp:
@@ -26,6 +32,10 @@ def main():
         command += ['-static'] if os.name == 'nt' else ['-lstdc++fs']
         subprocess.check_call(command + ['-o', driver])
         subprocess.check_call([driver, os.path.join(temp, 'synthetic')])
+        # A separate process makes the budget independent of parser/exporter
+        # allocations. Windows lacks RLIMIT_AS; it still checks the large data.
+        memory_options = {'preexec_fn': limit_base64_memory} if sys.platform.startswith('linux') else {}
+        subprocess.check_call([driver, '--base64-memory'], **memory_options)
 
 
 if __name__ == '__main__':

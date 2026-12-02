@@ -26,6 +26,7 @@
 #include <fstream>
 #include <limits>
 #include <new>
+#include <stdexcept>
 
 #if __has_include(<filesystem>)
 #include <filesystem>
@@ -336,41 +337,30 @@ namespace
             err = "FETCH: invalid literal";
             return false;
         }
+        std::size_t value = 0;
         for (unsigned char c : text)
         {
-            if (c < '0' || c > '9')
+            if (c < '0' || c > '9' ||
+                value > (std::numeric_limits<std::size_t>::max() - (c - '0')) / 10)
             {
                 err = "FETCH: invalid literal";
                 return false;
             }
+            value = value * 10 + (c - '0');
         }
-        try
-        {
-            const unsigned long value = std::stoul(text);
-            if (value > static_cast<unsigned long>(std::numeric_limits<std::size_t>::max()))
-            {
-                err = "FETCH: invalid literal";
-                return false;
-            }
-            out = static_cast<std::size_t>(value);
-            return true;
-        }
-        catch (const std::invalid_argument&)
-        {
-            err = "FETCH: invalid literal";
-            return false;
-        }
-        catch (const std::out_of_range&)
-        {
-            err = "FETCH: invalid literal";
-            return false;
-        }
+        out = value;
+        return true;
     }
 
     bool allocateLiteral(std::string& out, std::size_t bytes, std::string& err)
     {
         try
         {
+            if (bytes > out.max_size())
+            {
+                err = "FETCH: invalid literal size";
+                return false;
+            }
             if (literalAllocationProbe && !literalAllocationProbe(bytes))
                 throw std::bad_alloc();
             out.resize(bytes);
@@ -378,9 +368,14 @@ namespace
         }
         catch (const std::bad_alloc&)
         {
-            out.clear();
-            out.shrink_to_fit();
+            std::string().swap(out);
             err = "FETCH: out of memory";
+            return false;
+        }
+        catch (const std::length_error&)
+        {
+            std::string().swap(out);
+            err = "FETCH: invalid literal size";
             return false;
         }
     }
@@ -401,7 +396,21 @@ bool ImapClient::fetchRawEmlByUid(ImapSession& ses,
 
     if (!validUid(uid)) { err = "FETCH: invalid UID"; return false; }
 
-    // ⬇️ ОТПРАВКА С TAG
+    // Any unread response bytes can contain text that looks like FETCH. Never
+    // let the next UID interpret those bytes as its own response.
+    struct FetchReplyGuard {
+        ImapSession& session;
+        std::string& body;
+        bool complete = false;
+        bool success = false;
+        ~FetchReplyGuard() {
+            if (!complete) session.sock.reset();
+            if (!success) body.clear();
+        }
+    } reply{ses, outRawEml};
+
+    try
+    {
     std::string tag =
             sendTagged(ses, "UID FETCH " + uid + " (BODY.PEEK[])");
 
@@ -412,13 +421,25 @@ bool ImapClient::fetchRawEmlByUid(ImapSession& ses,
     // 1️⃣ Ищем {size}
     while (recvLine(ses.sock, line))
     {
-        if (line.rfind(tag + " NO", 0) == 0 || line.rfind(tag + " BAD", 0) == 0) {
-            err = "FETCH rejected: " + line; return false;
+        const auto status = taggedStatus(line, tag);
+        if (status == "NO" || status == "BAD") {
+            reply.complete = true;
+            err = status == "NO" ? "FETCH denied (NO)" : "FETCH rejected: BAD";
+            return false;
+        }
+        if (status == "OK") {
+            err = "FETCH: no literal size";
+            return false;
         }
         auto lb = line.find('{');
         auto rb = line.find('}');
-        if (lb != std::string::npos && rb != std::string::npos && rb > lb)
+        if (lb != std::string::npos || rb != std::string::npos)
         {
+            if (lb == std::string::npos || rb == std::string::npos || rb <= lb)
+            {
+                err = "FETCH: invalid literal";
+                return false;
+            }
             if (!parseLiteralSize(line.substr(lb + 1, rb - lb - 1), literalSize, err))
                 return false;
             sawLiteral = true;
@@ -426,9 +447,14 @@ bool ImapClient::fetchRawEmlByUid(ImapSession& ses,
         }
     }
 
-    if (!sawLiteral || literalSize == 0)
+    if (!sawLiteral)
     {
         err = "FETCH: no literal size: " + astra_mail::net::lastError();
+        return false;
+    }
+    if (literalSize == 0)
+    {
+        err = "FETCH: invalid literal size";
         return false;
     }
 
@@ -455,12 +481,16 @@ bool ImapClient::fetchRawEmlByUid(ImapSession& ses,
     astra_mail::net::beginResponse(ses.sock, astra_mail::net::settingsFor(ses.sock).imapCommandMs);
     while (recvLine(ses.sock, line))
     {
-        if (line.rfind(tag + " OK", 0) == 0)
+        const auto status = taggedStatus(line, tag);
+        if (status == "OK") {
+            reply.complete = true;
+            reply.success = true;
             return true;
+        }
 
-        if (line.rfind(tag + " NO", 0) == 0 ||
-            line.rfind(tag + " BAD", 0) == 0)
+        if (status == "NO" || status == "BAD")
         {
+            reply.complete = true;
             err = "FETCH failed";
             return false;
         }
@@ -468,6 +498,19 @@ bool ImapClient::fetchRawEmlByUid(ImapSession& ses,
 
     err = "FETCH: connection closed";
     return false;
+    }
+    catch (const std::bad_alloc&)
+    {
+        std::string().swap(outRawEml);
+        err = "FETCH: out of memory";
+        return false;
+    }
+    catch (const std::length_error&)
+    {
+        std::string().swap(outRawEml);
+        err = "FETCH: invalid literal size";
+        return false;
+    }
 }
 
 

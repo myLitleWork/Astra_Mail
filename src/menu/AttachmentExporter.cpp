@@ -138,23 +138,6 @@ namespace astra_mail
         return false;
     }
 
-    static std::string reserveLeaf(std::vector<std::string>& reserved, const std::string& filename)
-    {
-        fs::path name(filename);
-        std::string leaf = name.filename().string();
-        const auto taken = [&](const std::string& candidate)
-        {
-            return std::find(reserved.begin(), reserved.end(), candidate) != reserved.end();
-        };
-        while (taken(leaf))
-        {
-            name = fs::path(name.stem().string() + "-" + name.extension().string());
-            leaf = name.string();
-        }
-        reserved.push_back(leaf);
-        return leaf;
-    }
-
     bool AttachmentExporter::exportBySubject(
             const std::string& subjectUsed,
             const std::string& uid,
@@ -165,47 +148,96 @@ namespace astra_mail
         const fs::path mailDir = outRoot_ / subjectDir / ("uid_" + uid);
         std::error_code ec;
         const bool mailDirExisted = fs::exists(mailDir, ec);
+        if (ec)
+            return false;
 
         fs::create_directories(mailDir, ec);
         if (ec)
             return false;
 
-        std::vector<std::string> reserved;
-        std::vector<fs::path> created;
-        bool ok = true;
+        struct Rollback
+        {
+            const fs::path& dir;
+            bool removeDir;
+            std::vector<fs::path> created;
+            bool complete = false;
+
+            ~Rollback()
+            {
+                if (complete) return;
+                // Cleanup must not hide the original filesystem exception.
+                // Only absent candidates are registered here, never reused files.
+                for (const auto& path : created)
+                {
+                    try { std::error_code ignored; fs::remove(path, ignored); }
+                    catch (...) {}
+                }
+                if (removeDir)
+                {
+                    try { std::error_code ignored; fs::remove(dir, ignored); }
+                    catch (...) {}
+                }
+            }
+        } rollback{mailDir, !mailDirExisted, {}};
+
+        std::vector<fs::path> assigned;
         for (const auto& a : attachments)
         {
-            const auto leaf = reserveLeaf(reserved, attachmentFilename(a.filename));
-            fs::path outFile = mailDir / leaf;
-            if (fs::exists(outFile, ec))
+            fs::path name(attachmentFilename(a.filename));
+            fs::path outFile;
+            bool reused = false;
+            std::string newHash;
+            for (;;)
             {
-                if (fs::is_regular_file(outFile, ec))
+                outFile = mailDir / name;
+                // One file can satisfy only one MIME part in this attempt.
+                // Start at the original name on every retry so files from a
+                // previous complete attempt can be reused without extra '-'.
+                const bool exists = fs::exists(outFile, ec);
+                if (ec) return false;
+                bool taken = std::find(assigned.begin(), assigned.end(), outFile) != assigned.end();
+                if (exists && !taken)
                 {
-                    const auto oldH = fileHash(outFile);
-                    const auto newH = bytesHash(a.data);
-                    if (!oldH.empty() && oldH == newH)
-                        continue;
+                    // Different spellings can name the same file on a
+                    // case-insensitive filesystem. Compare file identity too.
+                    for (const auto& path : assigned)
+                    {
+                        taken = fs::equivalent(outFile, path, ec);
+                        if (ec) return false;
+                        if (taken) break;
+                    }
                 }
-                outFile = makeUnique(mailDir, fs::path(leaf));
+                if (!taken)
+                {
+                    if (!exists) break;
+
+                    const bool regular = fs::is_regular_file(outFile, ec);
+                    if (ec) return false;
+                    if (regular)
+                    {
+                        if (newHash.empty()) newHash = bytesHash(a.data);
+                        const auto oldHash = fileHash(outFile);
+                        if (!oldHash.empty() && oldHash == newHash)
+                        {
+                            reused = true;
+                            break;
+                        }
+                    }
+                }
+                name = fs::path(name.stem().string() + "-" + name.extension().string());
             }
+
+            assigned.push_back(outFile);
+            if (reused) continue;
+            // Register before writing, including a possible partial file.
+            rollback.created.push_back(outFile);
             if (!writeAttachment(outFile, a))
-            {
-                fs::remove(outFile, ec);
-                ok = false;
-                break;
-            }
-            created.push_back(outFile);
+                return false;
             std::cout << "[OK] " << outFile.string()
                       << " (" << a.data.size() << " bytes)\n";
         }
-        if (!ok)
-        {
-            for (const auto& path : created)
-                fs::remove(path, ec);
-            if (!mailDirExisted)
-                fs::remove(mailDir, ec);
-        }
-        return ok;
+        rollback.complete = true;
+        return true;
     }
 
     bool AttachmentExporter::exportByExtension(

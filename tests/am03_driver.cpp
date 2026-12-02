@@ -67,17 +67,24 @@ int main(int argc, char** argv) {
             std::vector<std::string> folders; std::string error;
             const bool ok = ImapClient::listMailboxes("127.0.0.1", imapPort, settings.userName, tb.mailPassword(), folders, error);
             std::cout << "IMAP_OK=" << ok << " FOLDERS=" << folders.size() << " ERROR=" << error << "\n";
-        } else if (mode == "imap-fetch" || mode == "imap-bad-literal" || mode == "imap-oom") {
+        } else if (mode == "imap-fetch" || mode == "imap-bad-literal" || mode == "imap-oom" ||
+                   mode == "imap-max-literal") {
             struct ProbeReset { ~ProbeReset() { ImapClient::setAllocationProbeForTests(nullptr); } } reset;
             if (mode == "imap-oom")
                 ImapClient::setAllocationProbeForTests([](std::size_t) { return false; });
             std::string body, error;
             bool threw = false;
             bool ok = false;
+            ImapSession session;
             try {
-                ok = ImapClient::fetchRawEmlByUid("127.0.0.1", imapPort, settings.userName, tb.mailPassword(), "INBOX", "1", body, error);
+                ok = imapOpen(session, "127.0.0.1", imapPort, error) &&
+                     imapLogin(session, settings.userName, tb.mailPassword(), error) &&
+                     imapSelect(session, "INBOX", error) &&
+                     ImapClient::fetchRawEmlByUid(session, "1", body, error);
             } catch (...) { threw = true; }
-            std::cout << "IMAP_OK=" << ok << " THREW=" << threw << " SIZE=" << body.size() << " ERROR=" << error << "\n";
+            std::cout << "IMAP_OK=" << ok << " THREW=" << threw << " SIZE=" << body.size()
+                      << " SESSION_OPEN=" << (session.sock >= 0) << " ERROR=" << error << "\n";
+            imapClose(session);
         } else if (mode == "imap-append") {
             ImapClient client(false); std::string error;
             const bool ok = client.imapAppendSent("Subject: synthetic\r\n\r\nsynthetic body\r\n", error);

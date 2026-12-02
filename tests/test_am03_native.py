@@ -114,16 +114,25 @@ class IMAP(object):
                     conn.sendall(b'* SEARCH\r\n' + tag + b' OK search\r\n')
                 elif command.startswith('UID FETCH'):
                     if self.mode == 'fetch-no':
-                        conn.sendall(tag + b' NO synthetic denied\r\n')
+                        conn.sendall(tag + b' NO synthetic-only echoed credential\r\n')
                         continue
                     if self.mode == 'bad-literal':
                         conn.sendall(b'* 1 FETCH (BODY[] {oops}\r\n' + tag + b' OK fetched\r\n')
                         continue
+                    if self.mode == 'max-literal':
+                        conn.sendall(b'* 1 FETCH (BODY[] {18446744073709551615}\r\n')
+                        continue
                     conn.sendall(b'* 1 FETCH (BODY[] {' + str(len(self.body)).encode('ascii') + b'}\r\n')
+                    if self.mode == 'short-body':
+                        conn.sendall(self.body[:100])
+                        break
                     for offset in range(0, len(self.body), 2000):
                         conn.sendall(self.body[offset:offset+2000])
                         if self.delay:
                             time.sleep(self.delay)
+                    if self.mode == 'missing-tag':
+                        conn.sendall(b')\r\n')
+                        break
                     conn.sendall(b')\r\n' + tag + b' OK fetched\r\n')
                 elif command.startswith('APPEND '):
                     if self.mode == 'append-no':
@@ -174,6 +183,12 @@ def elapsed(out):
     return int(re.search(r'ELAPSED_MS=(\d+)', out).group(1))
 
 
+def fetch_fields(out):
+    # Each field is independent of its position in the driver's diagnostics.
+    return {name: int(re.search(r'\b' + name + r'=(\d+)\b', out).group(1))
+            for name in ('IMAP_OK', 'THREW', 'SIZE', 'SESSION_OPEN')}
+
+
 def main():
     compile_driver()
     smtp, imap = SMTP(), IMAP()
@@ -191,19 +206,40 @@ def main():
         check('IMAP_OK=0' in out and elapsed(out) < 400 and 'synthetic denied' in out, 'IMAP NO fails immediately with reason')
         peer = IMAP(delay=0.09)
         out = finish(launch('imap-fetch', smtp, peer, home))
-        check('IMAP_OK=1 SIZE={}'.format(len(peer.body)) in out and elapsed(out) > 700,
+        fields = fetch_fields(out)
+        check(fields['IMAP_OK'] == 1 and fields['THREW'] == 0 and fields['SIZE'] == len(peer.body) and
+              fields['SESSION_OPEN'] == 1 and elapsed(out) > 700,
               'progressing FETCH exceeds command/idle duration without premature timeout')
         peer = IMAP(delay=0.6)
         out = finish(launch('imap-fetch', smtp, peer, home))
-        check('IMAP_OK=0' in out and elapsed(out) < 900, 'stalled IMAP literal has bounded idle wait')
+        fields = fetch_fields(out)
+        check(fields['IMAP_OK'] == 0 and fields['THREW'] == 0 and fields['SIZE'] == 0 and
+              fields['SESSION_OPEN'] == 0 and elapsed(out) < 900, 'stalled IMAP literal has bounded idle wait')
         out = finish(launch('imap-fetch', smtp, IMAP(mode='fetch-no'), home))
-        check('IMAP_OK=0' in out and elapsed(out) < 400 and 'denied' in out, 'FETCH NO exits without waiting for a nonexistent literal')
+        fields = fetch_fields(out)
+        check(fields['IMAP_OK'] == 0 and fields['THREW'] == 0 and fields['SIZE'] == 0 and
+              fields['SESSION_OPEN'] == 1 and elapsed(out) < 400 and 'FETCH denied (NO)' in out and
+              'synthetic-only' not in out, 'FETCH NO exits without waiting for a nonexistent literal')
         out = finish(launch('imap-bad-literal', smtp, IMAP(mode='bad-literal'), home))
-        check('IMAP_OK=0' in out and 'THREW=0' in out and 'invalid literal' in out,
+        fields = fetch_fields(out)
+        check(fields['IMAP_OK'] == 0 and fields['THREW'] == 0 and fields['SIZE'] == 0 and
+              fields['SESSION_OPEN'] == 0 and 'invalid literal' in out,
               'non-numeric IMAP literal is a controlled fetch error')
+        out = finish(launch('imap-max-literal', smtp, IMAP(mode='max-literal'), home))
+        fields = fetch_fields(out)
+        check(fields['IMAP_OK'] == 0 and fields['THREW'] == 0 and fields['SIZE'] == 0 and
+              fields['SESSION_OPEN'] == 0 and 'invalid literal' in out,
+              'SIZE_MAX literal is rejected without throwing or keeping the session')
         out = finish(launch('imap-oom', smtp, imap, home))
-        check('IMAP_OK=0' in out and 'THREW=0' in out and 'out of memory' in out and 'SIZE=0' in out,
+        fields = fetch_fields(out)
+        check(fields['IMAP_OK'] == 0 and fields['THREW'] == 0 and fields['SIZE'] == 0 and
+              fields['SESSION_OPEN'] == 0 and 'out of memory' in out,
               'allocation failure is a controlled fetch error without a huge buffer')
+        for mode in ('short-body', 'missing-tag'):
+            out = finish(launch('imap-fetch', smtp, IMAP(mode=mode), home))
+            fields = fetch_fields(out)
+            check(fields['IMAP_OK'] == 0 and fields['THREW'] == 0 and fields['SIZE'] == 0 and
+                  fields['SESSION_OPEN'] == 0, 'incomplete FETCH invalidates the session: ' + mode)
         peer = IMAP(delay=0.7)
         out = finish(launch('imap-append', smtp, peer, home))
         check('IMAP_OK=1' in out and len(peer.appends) == 1 and elapsed(out) > 600,

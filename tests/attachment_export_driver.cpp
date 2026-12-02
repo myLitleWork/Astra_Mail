@@ -17,6 +17,11 @@ int main(int argc, char** argv)
         } reset;
         if (kind == "online-oom")
             ImapClient::setAllocationProbeForTests([](std::size_t) { return false; });
+        else if (kind == "online-oom-once")
+            ImapClient::setAllocationProbeForTests([](std::size_t) {
+                static unsigned attempts = 0;
+                return attempts++ != 0;
+            });
         const bool ok = offline
             ? CmdExportUnreadToFolders::runExportFromLocalInbox(argv[3], strategy, &std::cout)
             : CmdExportUnreadToFolders::runExport("127.0.0.1", std::stoi(argv[2]),

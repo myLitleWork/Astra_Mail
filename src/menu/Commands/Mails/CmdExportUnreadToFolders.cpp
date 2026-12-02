@@ -19,6 +19,7 @@
 #include <map>
 #include <new>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <vector>
 #include <fstream>
@@ -552,7 +553,33 @@ namespace astra_mail {
                 return false;
             }
 
+            const auto restoreImap = [&](const std::string& mailbox)
+            {
+                try
+                {
+                    if (imapOpen(ses, host, port, err) &&
+                        imapLogin(ses, user, pass, err) &&
+                        imapSelect(ses, mailbox, err))
+                        return true;
+                }
+                catch (const std::bad_alloc&)
+                {
+                    err = "IMAP recovery: out of memory";
+                }
+                catch (const std::length_error&)
+                {
+                    err = "IMAP recovery: invalid size";
+                }
+                ses.sock.reset();
+                exportOk = false;
+                noteMail(log, outcomes, "IMAP-сессия не восстановлена. Входящая обработка остановлена; непрочитанные письма оставлены для повторной попытки.");
+                return false;
+            };
+
+            bool stopImap = false;
             for (const auto& folder : folders) {
+                if (ses.sock < 0 && !restoreImap(folder.imapName))
+                    break;
                 std::vector<std::string> uids;
                 if (!ImapClient::searchUnreadUids(ses, folder.imapName, uids, err)) {
                     if (log) *log << "[IMAP] search in " << folder.displayName << " failed: " << err << "\n";
@@ -586,16 +613,20 @@ namespace astra_mail {
                     }
 
                     std::string raw;
+                    if (ses.sock < 0 && !restoreImap(folder.imapName))
+                    {
+                        stopImap = true;
+                        break;
+                    }
                     if (!ImapClient::fetchRawEmlByUid(ses, uid, raw, err)) {
+                        exportOk = false;
                         if (err.find("out of memory") != std::string::npos)
                         {
                             noteMail(log, outcomes, "uid=" + uid + " Недостаточно памяти для письма. Письмо оставлено непрочитанным.");
-                            exportOk = false;
                         }
                         else if (err.find("invalid literal") != std::string::npos)
                         {
                             noteMail(log, outcomes, "uid=" + uid + " Сервер прислал некорректный размер. Письмо оставлено непрочитанным.");
-                            exportOk = false;
                         }
                         else if (log) *log << "[IMAP] FETCH uid=" << uid << " failed\n";
                         continue;
@@ -632,7 +663,7 @@ namespace astra_mail {
 
                         std::vector<uint8_t> data;
                         if (pp.transferEncoding == "base64") {
-                            const auto decoded = decodeBase64Checked(pp.body);
+                            auto decoded = decodeBase64Checked(pp.body);
                             if (!decoded.ok)
                             {
                                 invalidBase64 = true;
@@ -643,7 +674,7 @@ namespace astra_mail {
                                 skippedEmptyBase64 = true;
                                 continue;
                             }
-                            data = decoded.data;
+                            data = std::move(decoded.data);
                         } else if (pp.transferEncoding == "quoted-printable") {
                             data = decodeQuotedPrintable(pp.body);
                         } else if (pp.transferEncoding.empty() ||
@@ -712,6 +743,8 @@ namespace astra_mail {
                         noteMail(log, outcomes, "uid=" + uid + " Недостаточно памяти для письма. Письмо оставлено непрочитанным.");
                     }
                 }
+                if (stopImap)
+                    break;
             }
 
             // Письма, уже скачанные в inbox (помечены прочитанными), но ещё не перенесённые на флешку

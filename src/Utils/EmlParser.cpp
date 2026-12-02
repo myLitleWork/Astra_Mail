@@ -214,16 +214,10 @@ static std::string decodeNameWords(const std::string& input)
             const auto payload = input.substr(encodingEnd + 1, end - encodingEnd - 1);
             if (encoding == "b")
             {
-                valid = !payload.empty() && payload.size() % 4 == 0 &&
-                    payload.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=") == std::string::npos;
-                const auto padding = payload.find('=');
-                if (padding != std::string::npos)
-                    valid = valid && padding >= payload.size() - 2 && payload.find_first_not_of('=', padding) == std::string::npos;
+                const auto bytes = decodeBase64StrictChecked(payload);
+                valid = !payload.empty() && bytes.ok;
                 if (valid)
-                {
-                    const auto bytes = decodeBase64(payload);
-                    decoded.assign(bytes.begin(), bytes.end());
-                }
+                    decoded.assign(bytes.data.begin(), bytes.data.end());
             }
             else if (encoding == "q")
             {
@@ -348,21 +342,33 @@ bool EmlParser::loadFile(const std::string& path, std::string& out, std::string&
     return true;
 }
 
+static bool findHeaderSeparator(const std::string& src, size_t& pos, size_t& length)
+{
+    // A MIME part may have no fields. Its empty header block ends with the
+    // first CRLF/LF, rather than the two line breaks after a nonempty field.
+    if (src.compare(0, 2, "\r\n") == 0) { pos = 0; length = 2; return true; }
+    if (!src.empty() && src.front() == '\n') { pos = 0; length = 1; return true; }
+    const auto crlf = src.find("\r\n\r\n");
+    const auto lf = src.find("\n\n");
+    pos = crlf != std::string::npos && (lf == std::string::npos || crlf < lf) ? crlf : lf;
+    if (pos == std::string::npos)
+        return false;
+    length = pos == crlf ? 4 : 2;
+    return true;
+}
+
 bool EmlParser::splitHeadersBody(const std::string& src,
                                  std::string& headers,
                                  std::string& body)
 {
     headers.clear();
     body.clear();
-
-    const auto crlf = src.find("\r\n\r\n");
-    const auto lf = src.find("\n\n");
-    const auto pos = crlf != std::string::npos && (lf == std::string::npos || crlf < lf) ? crlf : lf;
-    if (pos == std::string::npos)
+    size_t pos, length;
+    if (!findHeaderSeparator(src, pos, length))
         return false;
 
     headers = src.substr(0, pos);
-    body = src.substr(pos + (pos == crlf ? 4 : 2));
+    body = src.substr(pos + length);
     return true;
 }
 
@@ -438,10 +444,8 @@ bool EmlParser::extractTopHeaders(const std::string& rawEml,
 bool EmlParser::readHeaderBlock(const std::string& rawEml, std::string& headers)
 {
     headers.clear();
-    const auto crlf = rawEml.find("\r\n\r\n");
-    const auto lf = rawEml.find("\n\n");
-    const auto pos = crlf != std::string::npos && (lf == std::string::npos || crlf < lf) ? crlf : lf;
-    if (pos == std::string::npos)
+    size_t pos, length;
+    if (!findHeaderSeparator(rawEml, pos, length))
         return false;
     headers.assign(rawEml.data(), pos);
     return true;
@@ -546,8 +550,8 @@ static bool decodeHeaderWord(const std::string& charset, const std::string& enco
     std::string bytes;
     if (encoding == "b")
     {
-        const auto result = decodeBase64Checked(payload);
-        if (!result.ok) return false;
+        const auto result = decodeBase64StrictChecked(payload);
+        if (payload.empty() || !result.ok) return false;
         bytes.assign(result.data.begin(), result.data.end());
     }
     else if (encoding == "q")

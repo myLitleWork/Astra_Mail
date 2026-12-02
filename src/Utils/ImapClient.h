@@ -60,8 +60,9 @@ void imapClose(ImapSession& ses);
                                   std::vector<std::string>& outFolders,
                                   std::string& err);
 
-
-
+        // An incomplete FETCH closes ses.sock. Reopen, authenticate and select
+        // the mailbox before reuse when ses.sock < 0. A fully consumed tagged
+        // NO/BAD leaves the session usable.
         static bool fetchRawEmlByUid(ImapSession& ses,
                               const std::string& uid,
                               std::string& outRawEml,

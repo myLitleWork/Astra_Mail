@@ -2,6 +2,7 @@
 """Actual export command + private synthetic IMAP; Python 3.5+, Linux build."""
 from __future__ import print_function
 import glob
+import errno
 import os
 import socket
 import subprocess
@@ -23,12 +24,15 @@ def check(ok, label):
 
 
 class Peer(object):
-    def __init__(self, body=None, items=None):
+    def __init__(self, body=None, items=None, abort_uid=None, reconnect=False, recovery_error=None):
         self.items = items if items is not None else [('ok', body)]
         self.body, self.commands, self.errors = body, [], []
+        self.abort_uid, self.recovery_error = abort_uid, recovery_error
+        self.connections = 2 if reconnect and recovery_error != 'connect' else 1
+        self.sessions, self.aborted_sessions = [], []
         self.listener = socket.socket()
         self.listener.bind(('127.0.0.1', 0))
-        self.listener.listen(1)
+        self.listener.listen(2)
         self.listener.settimeout(10)
         self.port = self.listener.getsockname()[1]
         self.thread = threading.Thread(target=self.serve, daemon=True)
@@ -36,34 +40,64 @@ class Peer(object):
 
     def serve(self):
         try:
-            conn, _ = self.listener.accept()
-            with conn:
-                conn.settimeout(10)
-                conn.sendall(b'* OK synthetic IMAP\r\n')
-                with conn.makefile('rb') as stream:
-                    while True:
-                        line = stream.readline()
-                        if not line:
-                            break
-                        tag, _, command = line.strip().partition(b' ')
-                        self.commands.append(command)
-                        if command.startswith(b'UID SEARCH'):
-                            uids = b' '.join(str(11 + i).encode('ascii') for i in range(len(self.items)))
-                            conn.sendall(b'* SEARCH ' + uids + b'\r\n')
-                        elif command.startswith(b'UID FETCH'):
-                            parts = command.split()
-                            uid = int(parts[2]) if len(parts) > 2 else 11
-                            kind, payload = self.items[uid - 11]
-                            if kind == 'oops':
-                                conn.sendall(b'* 1 FETCH (BODY[] {oops}\r\n')
-                            else:
-                                conn.sendall(b'* 1 FETCH (BODY[] {' + str(len(payload)).encode('ascii') + b'}\r\n' + payload + b')\r\n')
-                        elif command == b'LOGOUT':
-                            conn.sendall(b'* BYE\r\n' + tag + b' OK logout\r\n')
-                            break
-                        elif not command.startswith((b'LOGIN ', b'SELECT ', b'UID STORE ')):
-                            raise AssertionError('unexpected command ' + repr(command))
-                        conn.sendall(tag + b' OK synthetic\r\n')
+            for session in range(self.connections):
+                conn, _ = self.listener.accept()
+                self.sessions.append([])
+                aborted, rejected = False, False
+                try:
+                    with conn:
+                        conn.settimeout(10)
+                        conn.sendall(b'* OK synthetic IMAP\r\n')
+                        with conn.makefile('rb') as stream:
+                            while True:
+                                line = stream.readline()
+                                if not line:
+                                    if aborted:
+                                        self.aborted_sessions.append(session)
+                                    elif not rejected:
+                                        raise AssertionError('unexpected EOF in session ' + str(session))
+                                    break
+                                if aborted or rejected:
+                                    raise AssertionError('command on unusable session ' + str(session))
+                                tag, _, command = line.strip().partition(b' ')
+                                self.commands.append(command)
+                                self.sessions[-1].append(command)
+                                if (session == 1 and self.recovery_error in ('login', 'select') and
+                                        command.startswith(self.recovery_error.upper().encode('ascii') + b' ')):
+                                    conn.sendall(tag + b' NO synthetic-only echoed credential\r\n')
+                                    rejected = True
+                                    continue
+                                if command.startswith(b'UID SEARCH'):
+                                    uids = b' '.join(str(11 + i).encode('ascii') for i in range(len(self.items)))
+                                    conn.sendall(b'* SEARCH ' + uids + b'\r\n')
+                                elif command.startswith(b'UID FETCH'):
+                                    parts = command.split()
+                                    uid = int(parts[2]) if len(parts) > 2 else 11
+                                    kind, payload = self.items[uid - 11]
+                                    aborted = session == 0 and uid == self.abort_uid
+                                    if aborted and self.recovery_error == 'connect':
+                                        self.listener.close()
+                                    if kind == 'no':
+                                        conn.sendall(tag + b' NO synthetic-only echoed credential\r\n')
+                                        continue
+                                    if kind in ('oops', 'max-literal'):
+                                        size = b'oops' if kind == 'oops' else b'18446744073709551615'
+                                        conn.sendall(b'* 1 FETCH (BODY[] {' + size + b'}\r\n')
+                                    else:
+                                        conn.sendall(b'* 1 FETCH (BODY[] {' + str(len(payload)).encode('ascii') + b'}\r\n' + payload + b')\r\n')
+                                elif command == b'LOGOUT':
+                                    # imapClose sends LOGOUT without reading a reply.
+                                    break
+                                elif not command.startswith((b'LOGIN ', b'SELECT ', b'UID STORE ')):
+                                    raise AssertionError('unexpected command ' + repr(command))
+                                conn.sendall(tag + b' OK synthetic\r\n')
+                except OSError as error:
+                    # Only the deliberately abandoned first FETCH may reset
+                    # its connection. Timeouts and later-session failures fail.
+                    if aborted and session == 0 and error.errno in (errno.ECONNRESET, errno.EPIPE):
+                        self.aborted_sessions.append(session)
+                    else:
+                        raise
         except Exception as error:
             self.errors.append(str(error))
         finally:
@@ -93,15 +127,17 @@ def main():
                 os.mkdir(output)
             return home, output
 
-        def run(home, output, body=None, kind=None, items=None):
+        def run(home, output, body=None, kind=None, items=None, abort_uid=None,
+                reconnect=False, recovery_error=None):
             env = dict(os.environ, HOME=home, LC_ALL='C.UTF-8')
-            peer = Peer(body, items) if body is not None or items is not None else None
+            peer = Peer(body, items, abort_uid, reconnect, recovery_error) if body is not None or items is not None else None
             mode = kind or ('online' if peer else 'offline')
             data = subprocess.check_output([driver, mode, str(peer.port) if peer else '0', output],
                 env=env, stderr=subprocess.STDOUT, timeout=15).decode('utf-8', 'replace')
             if peer:
                 peer.thread.join(3)
-                check(not peer.thread.is_alive() and not peer.errors, 'synthetic IMAP session completes cleanly')
+                check(not peer.thread.is_alive() and not peer.errors,
+                      'synthetic IMAP session completes cleanly: ' + repr(peer.errors))
             return data, peer
 
         def message(disposition, payload=b'X\r\n\r\n', encoding=b'8BIT'):
@@ -227,17 +263,66 @@ def main():
 
         good = message(b'Content-Disposition: attachment; filename=2009.ATL', b'Z')
         home, output = fixture('bad-literal')
-        data, peer = run(home, output, items=[('oops', b''), ('ok', good)])
+        data, peer = run(home, output, items=[('oops', b''), ('ok', good)],
+                         abort_uid=11, reconnect=True)
         stored = [command for command in peer.commands if command.startswith(b'UID STORE ')]
         check('EXPORT_OK=0' in data and 'некорректный размер' in data and len(stored) == 1 and b'12' in stored[0],
               'bad literal skips one letter and the next letter is saved')
         check(os.path.isfile(os.path.join(output, 'ATL', '2009.ATL')), 'letter after a bad literal is saved')
 
         home, output = fixture('oom')
-        data, peer = run(home, output, good, kind='online-oom')
+        data, peer = run(home, output, good, kind='online-oom', abort_uid=11)
         check('EXPORT_OK=0' in data and 'Недостаточно памяти' in data, 'allocation failure skips the letter')
         check(not any(command.startswith(b'UID STORE ') for command in peer.commands),
               'allocation failure leaves the letter unread')
+
+        wrong = message(b'Content-Disposition: attachment; filename=2009.ATL', b'WRONG')
+        misleading_body = (b'Subject: innocent text\r\nContent-Type: text/plain\r\n\r\n'
+                           b'Valid text can contain a protocol-looking line:\r\n'
+                           b'* 9 FETCH (BODY[] {' + str(len(wrong)).encode('ascii') +
+                           b'}\r\n' + wrong + b')\r\n')
+        right = message(b'Content-Disposition: attachment; filename=2009.ATL', b'RIGHT')
+        home, output = fixture('oom-stream-desync')
+        data, peer = run(home, output, items=[('ok', misleading_body), ('ok', right)],
+                         kind='online-oom-once', abort_uid=11, reconnect=True)
+        with open(os.path.join(output, 'ATL', '2009.ATL'), 'rb') as stream:
+            check('EXPORT_OK=0' in data and stream.read() == b'RIGHT',
+                  'allocation failure cannot turn text inside UID 11 into the body of UID 12')
+        stored = [command.split()[2] for command in peer.commands if command.startswith(b'UID STORE ')]
+        fetched = [command.split()[2] for command in peer.commands if command.startswith(b'UID FETCH ')]
+        check(stored == [b'12'] and fetched == [b'11', b'12'] and peer.aborted_sessions == [0],
+              'only UID 12 is seen and the failed UID is not fetched again')
+        check(len(peer.sessions) == 2 and peer.sessions[1][0].startswith(b'LOGIN ') and
+              peer.sessions[1][1] == b'SELECT "INBOX"' and peer.sessions[1][2].startswith(b'UID FETCH 12 '),
+              'next UID uses a newly authenticated session with the same selected mailbox')
+
+        for name, first in [('max-literal', ('max-literal', b'')), ('zero-literal', ('ok', b''))]:
+            home, output = fixture(name)
+            data, peer = run(home, output, items=[first, ('ok', right)], abort_uid=11, reconnect=True)
+            with open(os.path.join(output, 'ATL', '2009.ATL'), 'rb') as stream:
+                check('EXPORT_OK=0' in data and stream.read() == b'RIGHT' and peer.aborted_sessions == [0],
+                      'unusable literal size closes the old session and saves the next UID: ' + name)
+            check([command.split()[2] for command in peer.commands if command.startswith(b'UID STORE ')] == [b'12'],
+                  'invalid literal size leaves only the first letter unread: ' + name)
+
+        home, output = fixture('fetch-no-then-success')
+        data, peer = run(home, output, items=[('no', b''), ('ok', right)])
+        with open(os.path.join(output, 'ATL', '2009.ATL'), 'rb') as stream:
+            check('EXPORT_OK=0' in data and stream.read() == b'RIGHT' and len(peer.sessions) == 1,
+                  'complete tagged NO permits the next UID on the same session')
+        check([command.split()[2] for command in peer.commands if command.startswith(b'UID STORE ')] == [b'12'],
+              'ordinary FETCH NO leaves the refused UID unread')
+
+        for stage in ('connect', 'login', 'select'):
+            home, output = fixture('recovery-failed-' + stage)
+            data, peer = run(home, output, items=[('ok', misleading_body), ('ok', right)],
+                             kind='online-oom-once', abort_uid=11, reconnect=True, recovery_error=stage)
+            check('EXPORT_OK=0' in data and 'Входящая обработка остановлена' in data and
+                  not os.path.exists(os.path.join(output, 'ATL')),
+                  'failed session recovery ends inbound without exporting the next UID: ' + stage)
+            check([command.split()[2] for command in peer.commands if command.startswith(b'UID FETCH ')] == [b'11'] and
+                  not any(command.startswith(b'UID STORE ') for command in peer.commands),
+                  'failed recovery neither retries the damaged UID nor marks a letter seen: ' + stage)
 
         home, output = fixture('offline-unreadable')
         original = os.path.join(home, '.local/share/AstraMail/inbox/synthetic/uid_11')

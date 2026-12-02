@@ -6,6 +6,10 @@ param([Parameter(Mandatory)][string]$PackageDirectory,
       [switch]$AllowSkippedTests)
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'AstraMailRelease.ps1')
+$nativeCountSource = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'AstraMailRelease.py'))
+$nativeCountMatch = [regex]::Match($nativeCountSource, '(?m)^EXPECTED_NATIVE_CHECKS = ([1-9][0-9]*)\r?$')
+if (!$nativeCountMatch.Success) { throw 'Missing canonical native-check expectation' }
+$expectedNativeChecks = [int]$nativeCountMatch.Groups[1].Value
 $base = (Resolve-Path -LiteralPath $PackageDirectory).Path
 $manifest = Get-Content -LiteralPath (Join-Path $base 'package-manifest.json') -Raw -Encoding UTF8 | ConvertFrom-Json
 if ($manifest.product -ne 'AstraMail' -or $manifest.version -ne $ExpectedVersion -or
@@ -17,14 +21,18 @@ if ($manifest.validation.testsSkipped -eq $true) {
         $manifest.validation.nativeChecks -ne 0 -or $manifest.validation.csvSampleContacts -ne 0 -or
         $manifest.validation.smtpAuthChecks -ne 0 -or $manifest.validation.smtpAuthUiChecks -ne 0 -or
         $manifest.validation.attachmentNameChecks -ne 0 -or $manifest.validation.attachmentExportChecks -ne 0 -or
+        $manifest.validation.attachmentCollisionChecks -ne 0 -or
+        $manifest.validation.base64MemoryChecks -ne 0 -or
         $manifest.validation.packagedUiCsvImport -ne $false -or
         $manifest.validation.isolatedInstaller -ne $false -or
         $manifest.validation.installedUiCsvImport -ne $false) { throw 'Skipped tests require explicit opt-in and accurate manifest evidence' }
     Write-Warning 'Package tests were skipped by explicit request; verifying integrity and provenance only.'
 } elseif ($AllowSkippedTests -or
-    $manifest.validation.nativeChecks -ne 492 -or $manifest.validation.csvSampleContacts -ne 3 -or
+    $manifest.validation.nativeChecks -ne $expectedNativeChecks -or $manifest.validation.csvSampleContacts -ne 3 -or
     $manifest.validation.smtpAuthChecks -lt 1 -or $manifest.validation.smtpAuthUiChecks -lt 1 -or
     $manifest.validation.attachmentNameChecks -lt 1 -or $manifest.validation.attachmentExportChecks -lt 1 -or
+    $manifest.validation.attachmentCollisionChecks -lt 1 -or
+    $manifest.validation.base64MemoryChecks -lt 1 -or
     $manifest.validation.packagedUiCsvImport -ne $true -or
     $manifest.validation.isolatedInstaller -ne $true -or
     $manifest.validation.installedUiCsvImport -ne $true) { throw 'Package provenance/validation mismatch' }

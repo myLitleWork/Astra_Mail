@@ -24,10 +24,29 @@ static std::string read(const fs::path& path)
     std::ifstream in(path, std::ios::binary);
     return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
 }
+
+static int checkBase64Memory()
+{
+    // Run in a separate process: the Linux runner applies RLIMIT_AS=200 MiB.
+    // Keep only the real 64 MiB input and its 48 MiB output alive at once.
+    const std::string input(64u * 1024u * 1024u, 'Q');
+    const auto decoded = decodeBase64Checked(input);
+    check(decoded.ok, "large valid base64 decodes");
+    check(decoded.data.size() == 48u * 1024u * 1024u, "large base64 has its exact decoded length");
+    const unsigned char expected[] = {0x41, 0x04, 0x10};
+    bool intact = true;
+    for (size_t i = 0; i < decoded.data.size(); ++i)
+        if (decoded.data[i] != expected[i % 3]) { intact = false; break; }
+    check(intact, "large base64 preserves every decoded byte");
+    std::cout << "BASE64_MEMORY_CHECKS=" << checks << '/' << checks << '\n';
+    return 0;
+}
+
 int main(int argc, char** argv)
 {
     if (argc != 2) return 2;
     try {
+        if (std::string(argv[1]) == "--base64-memory") return checkBase64Memory();
         const fs::path root(argv[1]);
         fs::create_directories(root);
         const std::string prefix = "Content-Type: application/octet-stream\r\n";
@@ -83,6 +102,37 @@ int main(int argc, char** argv)
         check(EmlParser::splitToPartsFromRaw(eml, parts, error) && parts.size() == 1, "raw multipart with folded boundary is split");
         const auto folded = EmlParser::parsePart(parts.front());
         check(folded.filename == "2009.ATL" && folded.body == "X", "raw message preserves attachment name and bytes");
+        for (const std::string newline : {"\r\n", "\n"}) {
+            const std::string headerlessPayload = "ordinary text" + newline + "--empty-suffix" + newline + newline + "tail";
+            const std::string headerless = "Content-Type: multipart/mixed; boundary=empty" + newline + newline +
+                "--empty" + newline + newline + headerlessPayload + newline + "--empty" + newline +
+                "Content-Disposition: attachment; filename=2009.ATL" + newline + newline + "X" + newline + "--empty--" + newline;
+            check(EmlParser::splitToPartsFromRaw(headerless, parts, error) && parts.size() == 2,
+                "CRLF and LF mixed messages accept a part with no own header fields");
+            check(parts.front().headers.empty() && parts.front().body == headerlessPayload &&
+                !EmlParser::parsePart(parts.front()).isAttachment && EmlParser::parsePart(parts.back()).filename == "2009.ATL" && parts.back().body == "X",
+                "headerless text and its false boundary do not hide the following attachment");
+            const std::string emptyBlock = newline + "body" + newline + newline + "more body";
+            std::string headers = "stale", body = "stale";
+            check(EmlParser::extractTopHeaders(emptyBlock, headers, body) && headers.empty() && body == emptyBlock.substr(newline.size()),
+                "header extraction recognizes an initial empty field block before later body separators");
+            headers = "stale";
+            check(EmlParser::readHeaderBlock(emptyBlock, headers) && headers.empty(),
+                "header-only extraction agrees about an empty header block");
+            check(EmlParser::splitToPartsFromRaw(newline, parts, error) && parts.size() == 1 && parts.front().headers.empty() && parts.front().body.empty(),
+                "an explicitly empty header block and empty body form a valid leaf");
+            const std::string damagedPart = "Content-Type: multipart/mixed; boundary=bad" + newline + newline +
+                "--bad" + newline + "Content-Type: text/plain" + newline + "body without separator" + newline + "--bad--" + newline;
+            check(!EmlParser::splitToPartsFromRaw(damagedPart, parts, error) && parts.empty() && !error.empty(),
+                "a nonempty MIME header block without its separator is still rejected");
+            headers = body = "stale";
+            const std::string damagedBlock = "Content-Type: text/plain" + newline + "body without separator";
+            check(!EmlParser::extractTopHeaders(damagedBlock, headers, body) && headers.empty() && body.empty(),
+                "full header extraction rejects a missing separator and clears stale outputs");
+            headers = "stale";
+            check(!EmlParser::readHeaderBlock(damagedBlock, headers) && headers.empty(),
+                "header-only extraction still rejects nonempty blocks without a separator");
+        }
         const std::string mixedPayload = "A\r\n\r\nB\n\n";
         const std::string mixed = "Content-Type: application/octet-stream\nContent-Disposition: attachment;\n filename=2009.ATL\n\n" + mixedPayload;
         check(EmlParser::splitToPartsFromRaw(mixed, parts, error) && parts.size() == 1 && parts.front().body == mixedPayload, "LF headers do not consume later CRLF sequences in binary payload");
@@ -111,6 +161,46 @@ int main(int argc, char** argv)
         check(blank.ok && blank.data.empty(), "whitespace-only base64 is a successful empty value");
         const auto padded = decodeBase64Checked("QUJDRA==");
         check(padded.ok && padded.data.size() == 4 && padded.data[0] == 'A' && padded.data[3] == 'D', "well-formed padded base64 still decodes");
+        const struct { const char* encoded; const char* expected; } completeBase64[] = {
+            {"", ""}, {"QQ==", "A"}, {"QUI=", "AB"}, {"QUJD", "ABC"},
+            {"QUJDRA==", "ABCD"}, {"QUJDREU=", "ABCDE"}, {"QUJDREVG", "ABCDEF"}};
+        for (const auto& value : completeBase64) {
+            const auto mime = decodeBase64Checked(value.encoded);
+            const auto strict = decodeBase64StrictChecked(value.encoded);
+            check(mime.ok && strict.ok && mime.data == strict.data && std::string(mime.data.begin(), mime.data.end()) == value.expected,
+                "complete padded and unpadded quartets have the expected bytes in both base64 modes");
+        }
+        for (const auto& value : {"=", "==", "====", "Q", "QU", "QUJ", "QUJDQ", "Q===", "QQ=", "QQ===", "QUI==", "QUJD=", "QUJD=REVG", "QQ==QQ==", "QUI=A", "Q=Q=", "QQ==\r\nA"}) {
+            const auto mime = decodeBase64Checked(value);
+            const auto strict = decodeBase64StrictChecked(value);
+            check(!mime.ok && mime.data.empty() && !strict.ok && strict.data.empty(),
+                "both base64 modes reject truncation, misplaced padding and data after padding");
+            check(decodeBase64(value).empty(), "legacy base64 does not expose a partial damaged buffer");
+        }
+        for (const std::string value : {"QUJD#REVG", "Q U\tJ\r\nD#R!EVG", "#QUJDREVG!", "QUJDREVG\xFF"}) {
+            const auto mime = decodeBase64Checked(value);
+            const auto strict = decodeBase64StrictChecked(value);
+            const auto legacy = decodeBase64(value);
+            check(mime.ok && std::string(mime.data.begin(), mime.data.end()) == "ABCDEF" && legacy == mime.data,
+                "MIME and legacy base64 keep ignoring non-alphabet bytes");
+            check(!strict.ok && strict.data.empty(), "encoded-word base64 rejects MIME-only ignored bytes");
+        }
+        const auto ignored = decodeBase64Checked("#\r\n!\t");
+        check(ignored.ok && ignored.data.empty(), "MIME input without significant base64 data is empty");
+        const auto ignoredAfterPadding = decodeBase64Checked("Q#Q= !=\r\n");
+        check(ignoredAfterPadding.ok && ignoredAfterPadding.data == std::vector<unsigned char>{'A'},
+            "ignored MIME bytes may surround padding without becoming significant data");
+        for (const std::string payload : {"QUJD#REVG", "QUJD REVG", "QUJD\tREVG", "QUJD=REVG", "QQ=", "QUJ", ""}) {
+            const std::string word = "=?UTF-8?B?" + payload + "?=";
+            check(parse(prefix + "Content-Disposition: attachment; filename=\"" + word + "\"").filename == word,
+                "invalid base64 filename words are preserved instead of MIME-decoded");
+            const auto header = EmlParser::decodeHeaderField("Subject: " + word + "\r\n", "Subject");
+            check(!header.ok && header.text.empty(), "invalid base64 header words fail the strict header decoder");
+        }
+        const auto base64Subject = EmlParser::decodeHeaderField("Subject: =?UTF-8?B?QUJDREVG?=\r\n", "Subject");
+        check(base64Subject.ok && base64Subject.text == "ABCDEF", "valid unpadded complete base64 header word still decodes");
+        const auto base64PaddedSubject = EmlParser::decodeHeaderField("Subject: =?UTF-8?B?QUI=?=\r\n", "Subject");
+        check(base64PaddedSubject.ok && base64PaddedSubject.text == "AB", "valid padded base64 header word still decodes");
         const auto foldedSubject = EmlParser::decodeHeaderField("subject: Folder\r\n Two\r\n", "Subject");
         check(foldedSubject.ok && foldedSubject.text == "Folder Two", "folded subject header is one readable line regardless of field case");
         const auto qSubject = EmlParser::decodeHeaderField("Subject: =?UTF-8?Q?Folder_Two?=\r\n", "Subject");
