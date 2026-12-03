@@ -7,6 +7,7 @@
 #include <unistd.h>
 #include <ctime>
 #include <iostream>
+#include <limits>
 
 namespace {
 class FileSink : public std::streambuf {
@@ -40,16 +41,41 @@ private:
 };
 }
 
-static std::string rfc2822Date()
+static bool rfc2822Date(std::string& date, std::string& err)
 {
-    std::time_t t = std::time(nullptr);
+    const std::time_t t = std::time(nullptr);
+    if (t == std::time_t(-1)) {
+        err = "Cannot get current time for MIME Date";
+        return false;
+    }
     std::tm tm{};
-    gmtime_r(&t, &tm);
+    if (!gmtime_r(&t, &tm)) {
+        err = "Cannot convert MIME Date to UTC";
+        return false;
+    }
+
+    // RFC 5322 names are ASCII, regardless of the process's LC_TIME.
+    static const char* const weekdays[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+    static const char* const months[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                         "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+    if (tm.tm_wday < 0 || tm.tm_wday > 6 || tm.tm_mon < 0 || tm.tm_mon > 11 ||
+        tm.tm_mday < 1 || tm.tm_mday > 31 || tm.tm_hour < 0 || tm.tm_hour > 23 ||
+        tm.tm_min < 0 || tm.tm_min > 59 || tm.tm_sec < 0 || tm.tm_sec > 60 ||
+        tm.tm_year < 0 || tm.tm_year > std::numeric_limits<int>::max() - 1900) {
+        err = "Invalid UTC time for MIME Date";
+        return false;
+    }
 
     char buf[64];
-    std::strftime(buf, sizeof(buf),
-                  "%a, %d %b %Y %H:%M:%S +0000", &tm);
-    return buf;
+    const int written = std::snprintf(buf, sizeof(buf), "%s, %02d %s %04d %02d:%02d:%02d +0000",
+                                     weekdays[tm.tm_wday], tm.tm_mday, months[tm.tm_mon],
+                                     tm.tm_year + 1900, tm.tm_hour, tm.tm_min, tm.tm_sec);
+    if (written <= 0 || static_cast<size_t>(written) >= sizeof(buf)) {
+        err = "Cannot format MIME Date";
+        return false;
+    }
+    date.assign(buf, static_cast<size_t>(written));
+    return true;
 }
 
 static std::string genMsgId(const std::string& from)
@@ -70,13 +96,15 @@ bool MimeFileBuilder::buildToStream(const EmailMessage& msg,
         return false;
     }
     std::clearerr(file);
+    std::string date;
+    if (!rfc2822Date(date, err)) return false;
     FileSink sink(file);
     std::ostream out(&sink);
 
     const std::string crlf = "\r\n";
     const std::string boundary = "----=_AstraMailBoundary_001";
 
-    out << "Date: " << rfc2822Date() << crlf;
+    out << "Date: " << date << crlf;
     out << "From: " << msg.from << crlf;
     out << "To: " << msg.to << crlf;
     out << "Subject: " << msg.subject << crlf;
