@@ -26,6 +26,7 @@ namespace astra_mail
     {
         std::string filename;
         std::vector<std::uint8_t> data;
+        bool isMessageText = false;
     };
 
     class AttachmentExporter

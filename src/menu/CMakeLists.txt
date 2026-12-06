@@ -1,5 +1,6 @@
 set(MENU_CPP
         ${CMAKE_SOURCE_DIR}/src/menu/AttachmentExporter.cpp
+        ${CMAKE_SOURCE_DIR}/src/menu/IncomingMessageText.cpp
         ${CMAKE_SOURCE_DIR}/src/menu/Menu.cpp
         ${CMAKE_SOURCE_DIR}/src/menu/MenuCreator.cpp
         ${CMAKE_SOURCE_DIR}/src/menu/MenuSeparator.cpp

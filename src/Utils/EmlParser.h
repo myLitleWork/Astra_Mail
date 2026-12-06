@@ -15,6 +15,7 @@ struct ParsedPart
     std::string transferEncoding;
 
     bool isTextPlain = false;
+    bool isTextHtml = false;
     bool isAttachment = false;
 
     std::string filename; // если attachment
@@ -41,6 +42,8 @@ public:
     };
     static DecodedHeaderField decodeHeaderField(const std::string& headers,
                                                 const std::string& name);
+    static std::string rawHeaderField(const std::string& headers, const std::string& name);
+    static bool decodeTextCharset(const std::string& charset, const std::string& bytes, std::string& utf8);
     // Header block only: the body is not copied.
     static bool readHeaderBlock(const std::string& rawEml, std::string& headers);
 

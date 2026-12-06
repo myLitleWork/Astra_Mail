@@ -1,9 +1,9 @@
 {
-    "formatVersion":  1,
-    "major":  3,
-    "minor":  4,
-    "patch":  4,
-    "productName":  "AstraMail",
-    "releaseFingerprintFormat":  1,
-    "releaseInputSha256":  "8b2cd993ea1cd2795a5f8257df6e732c6f59db6695a1ad34e6a42661a6a16421"
+  "formatVersion": 1,
+  "major": 3,
+  "minor": 4,
+  "patch": 5,
+  "productName": "AstraMail",
+  "releaseFingerprintFormat": 1,
+  "releaseInputSha256": "e67bc9480f22810c757f00bea7628bc87fe8047b435415f16f1936cda64a4ca3"
 }

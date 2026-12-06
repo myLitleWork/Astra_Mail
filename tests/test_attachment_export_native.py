@@ -114,7 +114,8 @@ def main():
         with open(os.path.join(root, 'attachment_groups.conf'), 'w') as stream:
             stream.write('ATL : .atl\nOTHER : *\n')
         with open(os.path.join(root, 'subject_rules.conf'), 'w', encoding='utf-8') as stream:
-            stream.write('EXPECTED|regex|^Folder Two$\nТЕСТ|wregex|^Тест$\nWIDE|wregex|.*\nПрочее|default|*\n')
+            stream.write('EXPECTED|regex|^Folder Two$\nEXPECTED|wregex|^Реестр поставок$\n'
+                         'ТЕСТ|wregex|^Тест$\nWIDE|wregex|.*\nПрочее|default|*\n')
 
         def fixture(name, blocked=False):
             home = os.path.join(root, name)
@@ -234,6 +235,93 @@ def main():
               'subject export keeps both same-named attachments')
         check(any(command.startswith(b'UID STORE ') for command in peer.commands),
               'complete subject export marks the letter seen')
+
+        report_mail = (
+            'From: Бухгалтерия <Office@example.org>\r\n'
+            'To: Склад <warehouse@example.org>\r\n'
+            'Cc: archive@example.org\r\nSubject: Реестр поставок\r\n'
+            'Date: Sun, 6 Dec 2026 14:35:20 +0500\r\nMessage-ID: <sample-1@example.org>\r\n'
+            'Content-Type: multipart/mixed; boundary=report\r\n\r\n'
+            '--report\r\nContent-Type: multipart/alternative; boundary=body\r\n\r\n'
+            '--body\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n'
+            'Добрый день!\r\nВо вложениях реестр и примечание к нему.\r\n'
+            '--body\r\nContent-Type: text/html\r\n\r\n<p>Alternative HTML</p>\r\n--body--\r\n'
+            '--report\r\nContent-Type: application/octet-stream\r\n'
+            'Content-Disposition: attachment; filename=reestr.csv\r\n'
+            'Content-Transfer-Encoding: base64\r\n\r\naWQsbmFtZQo=\r\n'
+            '--report\r\nContent-Type: text/plain\r\n'
+            'Content-Disposition: attachment; filename=notes.txt\r\n\r\nNOTE\r\n--report--\r\n'
+        ).encode('utf-8')
+        report_name = 'Бухгалтерия_2026-12-06_14-35-20.txt'
+        home, output = fixture('message-text')
+        data, peer = run(home, output, report_mail, kind='online-subject')
+        letter_dir = os.path.join(output, 'EXPECTED', 'uid_11')
+        with open(os.path.join(letter_dir, report_name), encoding='utf-8') as stream:
+            report = stream.read()
+        check('EXPORT_OK=1' in data and set(os.listdir(letter_dir)) == {report_name, 'reestr.csv', 'notes.txt'},
+              'subject export uses the contact nickname and saves the TXT alongside both attachments')
+        expected_report = (
+            'От кого: Бухгалтерия <Office@example.org>\nКому: Склад <warehouse@example.org>\n'
+            'Копия: archive@example.org\nТема: Реестр поставок\n'
+            'Дата и время отправки: Sun, 6 Dec 2026 14:35:20 +0500\n'
+            'ID письма: <sample-1@example.org>\nВложения:\n- reestr.csv (8 байт)\n- notes.txt (4 байт)\n'
+            '\nТекст сообщения\n\nДобрый день!\nВо вложениях реестр и примечание к нему.\n'
+        )
+        check(report == expected_report,
+              'TXT contains the expected metadata, decoded attachment sizes and the plain body')
+        check(any(command.startswith(b'UID STORE ') for command in peer.commands),
+              'message with attachments and TXT is marked seen')
+
+        home, output = fixture('message-text-offline')
+        inbox_dir = os.path.join(home, '.local/share/AstraMail/inbox/EXPECTED/uid_11')
+        os.makedirs(inbox_dir)
+        with open(os.path.join(inbox_dir, report_name), 'wb') as stream:
+            stream.write(report.encode('utf-8'))
+        data, _ = run(home, output)
+        with open(os.path.join(output, 'OTHER', report_name), encoding='utf-8') as stream:
+            check('EXPORT_OK=1' in data and stream.read() == report,
+                  'offline export carries a locally saved TXT to the output')
+
+        home, output = fixture('message-text-write-failed')
+        data, peer = run(home, output, report_mail, kind='online-subject-text-write-failed')
+        check('EXPORT_OK=0' in data and not os.path.exists(os.path.join(output, 'EXPECTED', 'uid_11'))
+              and not any(command.startswith(b'UID STORE ') for command in peer.commands),
+              'failed subject export rolls back and keeps the message unread')
+
+        html_mail = (
+            b'From: "Display, Name" <someone@example.org>\r\nTo: team@example.org\r\n'
+            b'Date: 6 Dec 2026 03:04 +0000\r\n'
+            b'Content-Type: text/html; charset=windows-1251\r\n'
+            b'Content-Transfer-Encoding: quoted-printable\r\n\r\n'
+            b'<head><title>hidden</title></head><p>=CF=F0=E8=E2=E5=F2 &amp; &#x1F44B;</p>'
+            b'<style>hidden</style><p>Second line</p>')
+        home, output = fixture('message-html')
+        data, peer = run(home, output, html_mail)
+        text_name = 'someone@example.org_2026-12-06_03-04-00.txt'
+        with open(os.path.join(output, 'OTHER', text_name), encoding='utf-8') as stream:
+            report = stream.read()
+        check('EXPORT_OK=1' in data and 'Вложения: нет' in report and
+              'Привет & 👋\nSecond line' in report and 'hidden' not in report,
+              'HTML-only message with no attachments exports readable UTF-8 under the full sender address')
+        data, peer = run(home, output, html_mail)
+        check('EXPORT_OK=1' in data and os.listdir(os.path.join(output, 'OTHER')) == [text_name],
+              'retry by extension reuses the saved TXT')
+
+        home, output = fixture('message-empty-text')
+        empty_text = report_mail.replace(
+            'Добрый день!\r\nВо вложениях реестр и примечание к нему.'.encode('utf-8'),
+            ' \t\u00a0'.encode('utf-8')).replace(b'Alternative HTML', b'&nbsp;<br>')
+        data, peer = run(home, output, empty_text, kind='online-subject')
+        check('EXPORT_OK=1' in data and set(os.listdir(os.path.join(output, 'EXPECTED', 'uid_11'))) ==
+              {'reestr.csv', 'notes.txt'}, 'whitespace in plain and HTML bodies creates no TXT')
+
+        home, output = fixture('message-text-name-clash')
+        clash = report_mail.replace(b'filename=notes.txt', b'filename="' + report_name.encode('utf-8') + b'"')
+        for _ in range(2):
+            data, peer = run(home, output, clash)
+            check('EXPORT_OK=1' in data and set(os.listdir(os.path.join(output, 'OTHER'))) ==
+                  {'reestr.csv', report_name, report_name[:-4] + '-.txt'},
+                  'a same-named attachment and TXT coexist without duplicates on retry')
 
         folded = (b'Subject: Folder\r\n Two\r\nContent-Type: application/octet-stream\r\n'
                   b'Content-Disposition: attachment; filename=2009.ATL\r\n\r\nX')

@@ -1,5 +1,6 @@
 #include "menu/Commands/Mails/CmdExportUnreadToFolders.h"
 #include "Utils/ImapClient.h"
+#include "core/contacts/ContactsManager.h"
 #include <iostream>
 #include <string>
 
@@ -12,6 +13,11 @@ int main(int argc, char** argv)
         const bool offline = kind.rfind("offline", 0) == 0;
         const bool bySubject = kind.find("subject") != std::string::npos;
         const ExportStrategy strategy{bySubject ? ExportMode::BySubject : ExportMode::ByExtension, !bySubject};
+        const Contact contact{"accounting", "office@example.org", "Бухгалтерия", "Бухгалтерия"};
+        if (!ContactsManager::instance().loadFromCache("synthetic", {{contact.key, contact}}, {}))
+            return 3;
+        if (kind == "online-subject-text-write-failed")
+            AttachmentExporter::setWriteFailureForTests(2);
         struct ProbeReset {
             ~ProbeReset() { ImapClient::setAllocationProbeForTests(nullptr); }
         } reset;

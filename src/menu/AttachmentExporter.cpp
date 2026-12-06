@@ -143,7 +143,6 @@ namespace astra_mail
             const std::string& uid,
             const std::vector<ExportedAttachment>& attachments)
     {
-        // ВАЖНО: папки создаём только если есть реальное вложение (как ты сделал)
         const std::string subjectDir = normalizeDirUtf8(subjectUsed);
         const fs::path mailDir = outRoot_ / subjectDir / ("uid_" + uid);
         std::error_code ec;
@@ -254,7 +253,23 @@ namespace astra_mail
             fs::path name(filename);
             fs::path dst = dir / name;
 
-            if (fs::exists(dst) && (strategy_.dedupByHash || filename != a.filename || fs::is_directory(dst)))
+            if (a.isMessageText)
+            {
+                const auto hash = bytesHash(a.data);
+                bool reused = false;
+                while (fs::exists(dst))
+                {
+                    if (fs::is_regular_file(dst) && fileHash(dst) == hash)
+                    {
+                        reused = true;
+                        break;
+                    }
+                    name = fs::path(name.stem().string() + "-" + name.extension().string());
+                    dst = dir / name;
+                }
+                if (reused) continue;
+            }
+            else if (fs::exists(dst) && (strategy_.dedupByHash || filename != a.filename || fs::is_directory(dst)))
             {
                 const auto oldH = strategy_.dedupByHash && fs::is_regular_file(dst) ? fileHash(dst) : std::string();
                 const auto newH = bytesHash(a.data);
@@ -266,7 +281,16 @@ namespace astra_mail
             }
 
 
-            if (!writeAttachment(dst, a)) { ok = false; continue; }
+            if (!writeAttachment(dst, a))
+            {
+                if (a.isMessageText)
+                {
+                    std::error_code ignored;
+                    fs::remove(dst, ignored);
+                }
+                ok = false;
+                continue;
+            }
             std::cout << "  ✔ "
                       << std::left << std::setw(25) << dst.filename().string()
                       << " (" << a.data.size() << " bytes)\n";

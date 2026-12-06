@@ -3,6 +3,10 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#ifndef _WIN32
+#include <cerrno>
+#include <iconv.h>
+#endif
 #include "Utils/Base64.h"
 
 
@@ -272,7 +276,9 @@ ParsedPart EmlParser::parsePart(const MimePart& p)
 
     const auto typeParams = parseParams(ct);
     out.charset = getParam(typeParams, "charset");
-    out.isTextPlain = lowerAscii(trim(ct.substr(0, ct.find(';')))) == "text/plain";
+    const auto mediaType = lowerAscii(trim(ct.substr(0, ct.find(';'))));
+    out.isTextPlain = mediaType.empty() || mediaType == "text/plain";
+    out.isTextHtml = mediaType == "text/html";
 
     // Content-Transfer-Encoding
     out.transferEncoding =
@@ -541,6 +547,47 @@ static bool convertHeaderBytes(const std::string& kind, const std::string& bytes
         appendUtf8(out, code);
     }
     return true;
+}
+
+std::string EmlParser::rawHeaderField(const std::string& headers, const std::string& name)
+{
+    return getHeaderValue(headers, name);
+}
+
+bool EmlParser::decodeTextCharset(const std::string& charset, const std::string& bytes, std::string& utf8)
+{
+    std::string kind;
+    if (headerCharset(charset.empty() ? "utf-8" : charset, kind))
+        return convertHeaderBytes(kind, bytes, utf8);
+#ifndef _WIN32
+    // Disallow iconv modifiers supplied by the message, including //IGNORE.
+    if (charset.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.:") != std::string::npos)
+        return false;
+    struct Converter
+    {
+        iconv_t handle;
+        ~Converter() { if (handle != (iconv_t)-1) iconv_close(handle); }
+    } converter{iconv_open("UTF-8", charset.c_str())};
+    if (converter.handle == (iconv_t)-1)
+        return false;
+
+    char* input = const_cast<char*>(bytes.data());
+    size_t remaining = bytes.size();
+    utf8.clear();
+    while (remaining)
+    {
+        char buffer[4096];
+        char* output = buffer;
+        size_t free = sizeof(buffer);
+        const auto result = iconv(converter.handle, &input, &remaining, &output, &free);
+        if (result == static_cast<size_t>(-1) && errno != E2BIG)
+            return false;
+        utf8.append(buffer, output);
+    }
+    return true;
+#else
+    return false;
+#endif
 }
 
 static bool decodeHeaderWord(const std::string& charset, const std::string& encoding, const std::string& payload, std::string& decoded)

@@ -4,6 +4,8 @@
 #include "core/thunderbird/ThunderbirdSettings.h"
 #include "Utils/SensitiveString.h"
 #include "core/idle/IdleBackground.h"
+#include "core/contacts/ContactsManager.h"
+#include "menu/IncomingMessageText.h"
 #include "Utils/ImapClient.h"
 #include "Utils/EmlParser.h"
 #include "Utils/Base64.h"
@@ -103,6 +105,23 @@ namespace astra_mail {
         }
 
         return out;
+    }
+
+    static bool decodeMimePart(const ParsedPart& part, std::vector<uint8_t>& data)
+    {
+        const auto& encoding = part.transferEncoding;
+        if (encoding == "base64")
+        {
+            auto decoded = decodeBase64Checked(part.body);
+            if (!decoded.ok) return false;
+            data = std::move(decoded.data);
+        }
+        else if (encoding == "quoted-printable")
+            data = decodeQuotedPrintable(part.body);
+        else if (encoding.empty() || encoding == "7bit" || encoding == "8bit" || encoding == "binary")
+            data.assign(part.body.begin(), part.body.end());
+        else return false;
+        return true;
     }
 
 
@@ -483,6 +502,7 @@ namespace astra_mail {
 
         SubjectFolderResolver subjResolver(config::subjectRules());
         subjResolver.load();
+        const auto contacts = ContactsManager::instance().contacts();
 
         ImapSession ses;
         std::string err;
@@ -652,56 +672,65 @@ namespace astra_mail {
 
                     std::vector<ExportedAttachment> attachments;
                     attachments.reserve(parts.size());
+                    std::vector<IncomingAttachmentInfo> attachmentInfo;
+                    std::string plainText, htmlText;
+                    bool invalidPlain = false;
+                    bool invalidHtml = false;
                     bool decodedAll = true;
-                    bool invalidBase64 = false;
                     bool skippedEmptyBase64 = false;
 
                     for (const auto &part: parts) {
                         ParsedPart pp = EmlParser::parsePart(part);
                         if (!pp.isAttachment)
-                            continue;
-
-                        std::vector<uint8_t> data;
-                        if (pp.transferEncoding == "base64") {
-                            auto decoded = decodeBase64Checked(pp.body);
-                            if (!decoded.ok)
+                        {
+                            if ((!pp.isTextPlain && !pp.isTextHtml) || pp.body.empty())
+                                continue;
+                            std::vector<uint8_t> bytes;
+                            std::string text;
+                            if (!decodeMimePart(pp, bytes) || !decodeIncomingText(pp, bytes, text))
                             {
-                                invalidBase64 = true;
-                                break;
-                            }
-                            if (decoded.data.empty())
-                            {
-                                skippedEmptyBase64 = true;
+                                (pp.isTextPlain ? invalidPlain : invalidHtml) = true;
                                 continue;
                             }
-                            data = std::move(decoded.data);
-                        } else if (pp.transferEncoding == "quoted-printable") {
-                            data = decodeQuotedPrintable(pp.body);
-                        } else if (pp.transferEncoding.empty() ||
-                                   pp.transferEncoding == "7bit" ||
-                                   pp.transferEncoding == "8bit" ||
-                                   pp.transferEncoding == "binary") {
-                            data.assign(pp.body.begin(), pp.body.end());
-                        } else {
-                            if (log) *log << "[SKIP] " << pp.filename << " unsupported encoding=" << pp.transferEncoding << "\n";
+                            if (hasIncomingText(text))
+                            {
+                                auto& body = pp.isTextPlain ? plainText : htmlText;
+                                if (!body.empty()) body += "\n\n";
+                                body += text;
+                            }
+                            continue;
+                        }
+
+                        std::vector<uint8_t> data;
+                        if (!decodeMimePart(pp, data))
+                        {
                             decodedAll = false;
+                            break;
+                        }
+                        attachmentInfo.push_back({pp.filename, data.size()});
+                        if (data.empty() && pp.transferEncoding == "base64")
+                        {
+                            skippedEmptyBase64 = true;
                             continue;
                         }
                         if (data.empty() && !pp.body.empty()) {
                             if (log) *log << "[SKIP] " << pp.filename << " decoded empty\n";
                             decodedAll = false;
-                            continue;
+                            break;
                         }
 
-                        ExportedAttachment a;
-                        a.filename = pp.filename;
-                        a.data = std::move(data);
-                        attachments.push_back(std::move(a));
+                        attachments.push_back({std::move(pp.filename), std::move(data)});
                     }
 
-                    if (invalidBase64 || !decodedAll) {
+                    if (!decodedAll) {
                         exportOk = false;
                         noteMail(log, outcomes, "uid=" + uid + " Письмо повреждено, оставлено непрочитанным. Файлы этой попытки не сохранены.");
+                        continue;
+                    }
+                    if (plainText.empty() ? (invalidHtml || (htmlText.empty() && invalidPlain)) : invalidPlain)
+                    {
+                        exportOk = false;
+                        noteMail(log, outcomes, "uid=" + uid + " Не удалось декодировать текст письма. Письмо оставлено непрочитанным.");
                         continue;
                     }
 
@@ -717,6 +746,10 @@ namespace astra_mail {
                         *log << "==================================================\n";
                     }
 
+                    const auto& body = plainText.empty() ? htmlText : plainText;
+                    if (!body.empty())
+                        attachments.push_back(makeIncomingMessageText(headers, contacts, attachmentInfo, body));
+
                     if (!exporter.exportAttachments(resolvedSubject, uid, attachments)) {
                         exportOk = false;
                         if (log) *log << "[Экспорт] uid=" << uid << " не сохранён полностью; письмо оставлено для повторной попытки.\n";
@@ -731,8 +764,8 @@ namespace astra_mail {
                     if (!subjectOk)
                     {
                         noteMail(log, outcomes, strategy.mode == ExportMode::BySubject
-                            ? "uid=" + uid + " Тема не распознана. Вложения сохранены в папке «Тема не распознана», письмо помечено прочитанным."
-                            : "uid=" + uid + " Тема не распознана. Вложения сохранены по типам, письмо помечено прочитанным.");
+                            ? "uid=" + uid + " Тема не распознана. Файлы письма сохранены в папке «Тема не распознана», письмо помечено прочитанным."
+                            : "uid=" + uid + " Тема не распознана. Файлы письма сохранены по типам, письмо помечено прочитанным.");
                     }
                     ++totalExported;
                     processedUids.insert(uid);
